@@ -84,6 +84,9 @@ def main():
                    input='#include "AdspCore.h"\n#include "AdspPlatform.h"\n' + checks, text=True, check=True)
     members = subprocess.check_output(['llvm-ar', 't', archive], text=True).splitlines()
     assert members == report['objects'] and len(members) == 14
+    adsp_imports = subprocess.check_output(['llvm-nm', '-ju', archive], text=True).splitlines()
+    cpu_exports = subprocess.check_output(['llvm-nm', '-jgU', tree / 'build/armcpu/libArmCpu.a'], text=True).splitlines()
+    assert '_armcpu_spi_resolve' in adsp_imports and '_armcpu_spi_resolve' in cpu_exports
     for folder, key in [(source, 'source_sha256'), (platform, 'platform_sha256')]:
         for name, digest in report[key].items():
             assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest

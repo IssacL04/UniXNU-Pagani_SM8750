@@ -1,11 +1,12 @@
 /include/ "oneplus13t.dts"
 
-// The HBP SPI engine is one consumer of the wrapper's shared DMA stream.
-// Give the domain its own nub so a mapper can serve all QUP1 clients.
 &smmu {
     status = "okay";
     unixnu,adt-name = "apps-smmu";
-    dma-coherent;
+};
+&ipcc {
+    status = "okay";
+    unixnu,adt-name = "ipcc";
 };
 &usb_hsphy {
     status = "okay";
@@ -32,6 +33,7 @@
         dma-coherent;
     };
     qup1-dma {
+        // All active serial engines in this wrapper share one DMA stream.
         compatible = "oneplus,pkx110-qup1-dma";
         unixnu,adt-name = "qup1-dma";
         iommus = <&smmu 0xa3 0>;
