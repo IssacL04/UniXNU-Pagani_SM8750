@@ -5,14 +5,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import runpy
+import struct
 import subprocess
 import tempfile
+import uuid
 
 from kernel_target import TRIPLE, check_object
 from iofamily_abi import object_slots, match_donor
 from fileset_emit import prelink_info
-from kc_image import Image
+from kc_image import Image, LC_SYMTAB
 
 TREE = Path(__file__).resolve().parents[1]
 
@@ -22,8 +25,9 @@ BASE_BYTES = 144
 REVISION = '1b96f8f04b9dff4dc0277ac43625bf694e62c5aa'
 
 
-def raw_media_personalities(donor):
-    _, metadata = prelink_info(Image(donor))
+def donor_storage(donor, base_imports):
+    cache = Image(donor)
+    _, metadata = prelink_info(cache)
     bundles = {d['CFBundleIdentifier']: d for d in metadata['_PrelinkInfoDictionary']}
     apfs = bundles['com.apple.filesystems.apfs']
     if FAMILY not in apfs['OSBundleLibraries']:
@@ -38,7 +42,38 @@ def raw_media_personalities(donor):
     if (whole['IOProviderClass'], whole['IOClass'], whole['IOPropertyMatch']) != (
             'IOMedia', 'AppleAPFSContainerScheme', [{'Whole': True}]):
         raise ValueError('the donor APFS container scheme does not match whole media')
-    return [block['IOClass'], whole['IOClass']]
+    generic = bundles[FAMILY]['IOKitPersonalities']['IOMediaBSDClient']
+    volume = apfs['IOKitPersonalities']['AppleAPFSVolumeBSDClient']
+    bsd_match = (volume['IOClass'], volume['IOProviderClass'], volume['IOResourceMatch'], volume['IOMatchCategory'])
+    if (bsd_match != ('AppleAPFSVolumeBSDClient', 'AppleAPFSVolume', 'IOBSD', generic['IOMatchCategory']) or
+            volume['IOProbeScore'] <= generic.get('IOProbeScore', 0)):
+        raise ValueError('expected an IOBSD volume client with priority over the generic media client')
+
+    # Distinguish source ABI compatibility from name-based linkage to the shipping family.
+    member = Image(donor, cache.entries[FAMILY][1])
+    uuid_cmd, _ = member.command(0x1b)  # LC_UUID
+    symtab, _ = member.command(LC_SYMTAB)
+    nsyms, = struct.unpack_from('<I', donor, symtab + 12)
+    export_bytes = 0
+    for cmd, offset, _ in member.commands:
+        if cmd == 0x80000033:  # LC_DYLD_EXPORTS_TRIE
+            export_bytes = max(export_bytes, struct.unpack_from('<I', donor, offset + 12)[0])
+        elif cmd in (0x22, 0x80000022):  # LC_DYLD_INFO, LC_DYLD_INFO_ONLY
+            export_bytes = max(export_bytes, struct.unpack_from('<I', donor, offset + 44)[0])
+    kernel = Image(donor, cache.entries['com.apple.kernel'][1])
+    section, = [s for s in kernel.sections if (s['segment'], s['name']) == ('__LINKINFO', '__symbolsets')]
+    sets = plistlib.loads(kernel.read(section['va'], section['size']))['SymbolsSets']
+    symbols = [symbol for group in sets for symbol in group['Symbols']]
+    names = {s['SymbolName'] for s in symbols if 'SymbolName' in s}
+    prefixes = tuple(s['SymbolPrefix'] for s in symbols if 'SymbolPrefix' in s)
+    declared = sorted(name for name in base_imports if name in names or name.startswith(prefixes))
+    return dict(whole_media_driver_classes=[block['IOClass'], whole['IOClass']],
+                volume_bsd_client=volume['IOClass'],
+                donor_storage_link_info=dict(family_version=bundles[FAMILY]['CFBundleVersion'],
+                    apfs_required_version=apfs['OSBundleLibraries'][FAMILY],
+                    family_uuid=str(uuid.UUID(bytes=donor[uuid_cmd + 8:uuid_cmd + 24])),
+                    family_nlist_entries=nsyms, family_export_trie_bytes=export_bytes,
+                    kernel_symbol_sets=len(sets), base_imports_in_kernel_symbol_sets=declared))
 
 
 def build_family(work, source, headers):
@@ -108,7 +143,7 @@ def qualify(ufs, obj, donor):
     return dict(driver_object_sha256=hashlib.sha256(ufs.read_bytes()).hexdigest(),
                 base_object_sha256=hashlib.sha256(obj.read_bytes()).hexdigest(),
                 public_base_imports=sorted(base_imports), base_instance_bytes=BASE_BYTES,
-                whole_media_driver_classes=raw_media_personalities(donor),
+                **donor_storage(donor, base_imports),
                 authenticated_virtual_slots=len(slots), donor_metaclass=BASE)
 
 
