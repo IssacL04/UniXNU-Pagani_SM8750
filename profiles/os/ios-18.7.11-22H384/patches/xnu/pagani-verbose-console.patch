@@ -1,6 +1,14 @@
 --- a/pexpert/arm/pe_init.c
 +++ b/pexpert/arm/pe_init.c
-@@ -541,7 +541,7 @@ PE_create_console(void)
+@@ -19,6 +19,7 @@
+ #include <kern/debug.h>
+ #include <libkern/section_keywords.h>
+ #include <os/overflow.h>
++#include <console/serial_protos.h>
+ 
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -541,10 +542,14 @@
  	 */
  	check_for_panic_log();
  
@@ -9,3 +17,77 @@
  		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
  	} else {
  		PE_initialize_console(&PE_state.video, kPETextMode);
++		/* vcattach will reacquire the screen with VM-backed text buffers. */
++		if (PE_state.video.v_display && !console_is_serial()) {
++			PE_initialize_console(NULL, kPEAcquireScreen);
++		}
+ 	}
+ }
+ 
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -954,6 +954,8 @@
+ static void
+ gc_reset_screen(void)
+ {
++	gc_hanging_cursor = 0;
++	gc_vt100state = ESnormal;
+ 	gc_reset_vt100();
+ 	gc_x = gc_y = 0;
+ }
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -402,8 +402,8 @@
+ 	}
+ }
+ 
+-static void
+-kernel_startup_log(startup_subsystem_id_t subsystem)
++static const char *
++kernel_startup_name(startup_subsystem_id_t subsystem)
+ {
+ 	static const char *names[] = {
+ 		[STARTUP_SUB_TUNABLES] = "tunables",
+@@ -427,14 +427,21 @@
+ 
+ 		/* LOCKDOWN is special and its value won't fit here. */
+ 	};
++	return subsystem < sizeof(names) / sizeof(names[0]) ? names[subsystem] : NULL;
++}
++
++static void
++kernel_startup_log(startup_subsystem_id_t subsystem)
++{
+ 	static startup_subsystem_id_t logged = STARTUP_SUB_NONE;
+ 
+ 	if (subsystem <= logged) {
+ 		return;
+ 	}
+ 
+-	if (subsystem < sizeof(names) / sizeof(names[0]) && names[subsystem]) {
+-		kernel_bootstrap_log(names[subsystem]);
++	const char *name = kernel_startup_name(subsystem);
++	if (name) {
++		kernel_bootstrap_log(name);
+ 	}
+ 	logged = subsystem;
+ }
+@@ -475,6 +482,18 @@
+ 		kprintf("%s: reached phase %d\n", __func__, upto);
+ 	}
+ 	startup_phase = upto;
++	/* The text console is available after KPRINTF. SYSCTL is the final
++	 * initialization boundary before IOKit acquires the screen. */
++	if (upto > STARTUP_SUB_KPRINTF && upto <= STARTUP_SUB_SYSCTL &&
++	    !console_is_serial() && PE_parse_boot_argn("-v", NULL, 0)) {
++		char bar[STARTUP_SUB_SYSCTL - STARTUP_SUB_KPRINTF + 1];
++		size_t completed = upto - STARTUP_SUB_KPRINTF;
++		const char *name = kernel_startup_name(upto);
++		memset(bar, '#', completed);
++		memset(bar + completed, '.', sizeof(bar) - 1 - completed);
++		bar[sizeof(bar) - 1] = '\0';
++		printf("XNU [%s] %s\n", bar, name ? name : "startup");
++	}
+ }
+ 
+ void
