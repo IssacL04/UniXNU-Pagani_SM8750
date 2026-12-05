@@ -187,6 +187,16 @@ archives = [
 tool = "kits/XnuPrelink/emit_prelink.py"
 kernelcache_sha256 = "557ccde6e0a233594a7328df5177a77c2976e23e4c5dbb6132829bc0ed50fb70"
 early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff009083bcc"
+# Only explicit roots retain their IOKit matching personalities.
+roots = [
+  "com.apple.iokit.IOStorageFamily", "com.apple.filesystems.apfs",
+  "com.apple.driver.AppleMobileFileIntegrity", "com.apple.kext.CoreTrust",
+  "com.apple.security.sandbox", "com.apple.driver.ApplePMGR",
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.iokit.IOSurface", "com.apple.iokit.IOMobileGraphicsFamily",
+  "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver",
+  "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBDeviceMux",
+]
 
 [os_overrides."ios-18.7.11-22H384".payload]
 title = "OnePlus 13T iOS 18.7.11"

@@ -5,8 +5,22 @@
 &smmu {
     status = "okay";
     unixnu,adt-name = "apps-smmu";
-    #iommu-cells = <2>;
     dma-coherent;
+};
+&usb_hsphy {
+    status = "okay";
+    unixnu,adt-name = "usb2-phy";
+};
+&usb_dwc3 {
+    status = "okay";
+    unixnu,adt-name = "usb-device";
+    dr_mode = "peripheral";
+    maximum-speed = "high-speed";
+    configuration-string = "standardBringup";
+    // The stock dwc3_mem_region reserves both sides of this IOVA window.
+    qcom,iommu-geometry = <0 0x90000000 0 0x60000000>;
+    phys = <&usb_hsphy>;
+    phy-names = "usb2-phy";
 };
 / {
     qup1-dma {
