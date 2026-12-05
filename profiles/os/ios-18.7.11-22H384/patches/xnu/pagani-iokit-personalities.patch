@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,31 @@
+@@ -34,6 +34,38 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -18,6 +18,13 @@
 +    "     'IOProviderClass' = IOPlatformDevice;"
 +    "     'IONameMatch'     = cpu;"
 +    "     'IOProbeScore'    = 2000:32;"
++    "   },"
++#endif
++#if defined(XNU_PAGANI_BATTERY) && XNU_PAGANI_BATTERY
++    "   {"
++    "     'IOClass'         = PaganiBattery;"
++    "     'IOProviderClass' = ArmDTPlatform;"
++    "     'IOMatchCategory' = PaganiBattery;"
 +    "   },"
 +#endif
 +#if defined(XNU_NATIVE_UFS) && XNU_NATIVE_UFS

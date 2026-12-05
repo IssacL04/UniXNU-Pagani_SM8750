@@ -161,7 +161,7 @@ boot_logo = "applelogo@1792~iphone.im4p"
 fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [os_overrides."ios-18.7.11-22H384".components]
-include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
+include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiBattery", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
 
 [os_overrides."ios-18.7.11-22H384".kernel]
 defconfig = "oneplus13t_ios18_defconfig"
@@ -172,6 +172,7 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "build-libpthread-kernel.py",
   "component:PaganiArmCpu",
+  "component:PaganiBattery",
   "component:NativeUfs",
   "check-ios18-storage-abi.py --kernelcache {kernelcache}",
   "check-ios18-hid.py --kernelcache {kernelcache}",
@@ -185,7 +186,7 @@ early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff009083
 
 [os_overrides."ios-18.7.11-22H384".payload]
 title = "OnePlus 13T iOS 18.7.11"
-kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "native-ufs-root=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
+kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "native-ufs-root=1", "pagani-battery=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
 static_trust_cache_member = "094-31934-044.dmg.aea.trustcache"
 trust_cache_sha256 = ["213bbb68da430b845e87b12e40c9e3c3d9ac73cfc23e8e3fc561a86800f9223b"]
 

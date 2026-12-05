@@ -18,7 +18,8 @@ import tomllib
 
 CACHE = 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
 VERSION = 'System/Library/CoreServices/SystemVersion.plist'
-PROGRAMS = {'sbin/launchd': 2, 'usr/lib/dyld': 7, 'usr/libexec/backboardd': 2,
+POWERD = 'System/Library/CoreServices/powerd.bundle/powerd'
+PROGRAMS = {'sbin/launchd': 2, 'usr/lib/dyld': 7, 'usr/libexec/backboardd': 2, POWERD: 2,
             'System/Library/CoreServices/SpringBoard.app/SpringBoard': 2}
 FRAMEWORKS = ('Metal', 'Network', 'CoreAudio')
 
@@ -225,8 +226,13 @@ def main():
             trusted = {(cdhash, kind) for cdhash, kind in struct.iter_unpack('<20sB3x', module[24:])}
             volume = dict(volume_sha256=digest, trust_cache_member=member)
             if name == 'os':
-                files = {path: check_program(extract(image, path, tmp).read_bytes(), kind, trusted)
-                         for path, kind in PROGRAMS.items()}
+                files = {}
+                for path, kind in PROGRAMS.items():
+                    member_file = extract(image, path, tmp)
+                    files[path] = check_program(member_file.read_bytes(), kind, trusted)
+                    if path == POWERD:
+                        test = tree / 'drivers/PaganiBattery/Test/check-pagani-battery-host.py'
+                        files[path]['power_source_keys'] = runpy.run_path(str(test))['check_powerd'](member_file)
             else:
                 files, volume['frameworks'] = check_caches(image, tmp, trusted, args.libzbitmap)
             results[name] = dict(volume, files=files)
