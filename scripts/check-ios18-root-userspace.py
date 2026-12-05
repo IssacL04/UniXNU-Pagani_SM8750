@@ -23,6 +23,8 @@ POWERD = 'System/Library/CoreServices/powerd.bundle/powerd'
 PROGRAMS = {'sbin/launchd': 2, 'usr/lib/dyld': 7, 'usr/libexec/backboardd': 2, POWERD: 2,
             'System/Library/CoreServices/SpringBoard.app/SpringBoard': 2}
 FRAMEWORKS = ('Metal', 'Network', 'CoreAudio')
+FLASHLIGHT_BUNDLE = 'System/Library/ControlCenter/Bundles/FlashlightModule.bundle'
+FLASHLIGHT_EXECUTABLE = 'FlashlightModule'
 
 
 def unpack_bitmap(image, member, output, tmp, library):
@@ -170,6 +172,9 @@ def check_caches(image, tmp, trusted, library):
     frameworks = [f'/System/Library/Frameworks/{name}.framework/{name}' for name in FRAMEWORKS]
     if any(path.encode() not in names for path in frameworks):
         raise ValueError('a required system framework is missing from the dyld image table')
+    flashlight_path = f'/{FLASHLIGHT_BUNDLE}/{FLASHLIGHT_EXECUTABLE}'
+    if flashlight_path.encode() not in names:
+        raise ValueError('Control Center flashlight executable missing from the signed dyld image table')
     # dyld_cache_header.subCacheArrayOffset/Count and dyld_subcache_entry in Apple's dyld_cache_format.h.
     table, count = struct.unpack_from('<II', main, 392)
     entry = struct.Struct('<16sQ32s')
@@ -185,7 +190,7 @@ def check_caches(image, tmp, trusted, library):
                 raise ValueError(f'{suffix}: wrong cache architecture or UUID')
             offset, size = struct.unpack_from('<QQ', data, 40)
             results[CACHE + suffix] = check_signature(data, offset, size, trusted, 14)
-    return results, frameworks
+    return results, frameworks, flashlight_path
 
 
 def main():
@@ -239,6 +244,13 @@ def main():
             trusted = {(cdhash, kind) for cdhash, kind in struct.iter_unpack('<20sB3x', module[24:])}
             volume = dict(volume_uuid=volume_uuid, volume_sha256=digest, trust_cache_member=member)
             if name == 'os':
+                info = plistlib.loads(extract(image, FLASHLIGHT_BUNDLE + '/Info.plist', tmp).read_bytes())
+                capabilities = info['UIRequiredDeviceCapabilities']
+                if (info['CFBundleIdentifier'] != 'com.apple.control-center.FlashlightModule' or
+                        info['CFBundleExecutable'] != FLASHLIGHT_EXECUTABLE or
+                        set(capabilities) != {'camera-flash', 'arm64'}):
+                    raise ValueError('unexpected Control Center flashlight identity or device requirements')
+                volume['flashlight_required_capabilities'] = capabilities
                 files = {}
                 for path, kind in PROGRAMS.items():
                     member_file = extract(image, path, tmp)
@@ -247,7 +259,7 @@ def main():
                         test = tree / 'drivers/PaganiBattery/Test/check-pagani-battery-host.py'
                         files[path]['power_source_keys'] = runpy.run_path(str(test))['check_powerd'](member_file)
             else:
-                files, volume['frameworks'] = check_caches(image, tmp, trusted, args.libzbitmap)
+                files, volume['frameworks'], volume['flashlight_image'] = check_caches(image, tmp, trusted, args.libzbitmap)
             results[name] = dict(volume, files=files)
             pages = sum(f['verified_pages'] for f in files.values())
             print(f'PASS: {name}: {len(files)} files and {pages} original signed pages', flush=True)
