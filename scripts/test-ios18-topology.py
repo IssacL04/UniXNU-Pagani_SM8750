@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from unixnu import cli, devicetree, feeds, kernel
+from unixnu import cli, devicetree, feeds, kernel, payload
 from unixnu.config import Context
 
 
@@ -100,6 +100,33 @@ int main(void) {
     subprocess.run([temp / 'timer'], check=True)
 
 
+def check_registration(temp, tree, machine):
+    # The selected !USE_APPLEARMSMP path boots a CPU in ml_processor_register.
+    registration = re.search(r'\bml_processor_register\(ml_processor_info_t \*in_processor_info,.*?\n\}', machine, re.S).group()
+    assert 'processor_boot(processor);' in registration
+    src = (tree / 'drivers/PaganiArmCpu/ArmCpu.cpp').read_text()
+    helper = re.search(r'static void noteCpuRegistration .*?\n\}', src, re.S).group()
+    obj = tree / 'build/armcpu/ArmCpu.o'
+    for method in ('__ZN6ArmCpu5startEP9IOService', '__ZN6ArmCpu15finishSecondaryEv'):
+        code = subprocess.check_output(['llvm-objdump', '-dr', f'--disassemble-symbols={method}', obj], text=True)
+        registered = code.index('ARM64_RELOC_BRANCH26\t_ml_processor_register')
+        after = code[registered:]
+        outlined = re.search(r'ARM64_RELOC_BRANCH26\s+(\S+noteCpuRegistration\S*)', after)
+        if outlined:
+            after = subprocess.check_output(['llvm-objdump', '-dr', '--disassemble-symbols=' + outlined[1], obj], text=True)
+        done = after.index('ARM64_RELOC_BRANCH26\t_ml_cpu_init_completed')
+        assert '_gIOAllCPUInitializedKey' in after[done:]
+    program = temp / 'registration.cpp'
+    fixture = Path(__file__).with_name('fixtures') / 'pagani-cpu-registration.cpp'
+    program.write_text(fixture.read_text().replace('/* REGISTRATION */', helper))
+    subprocess.run(['c++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror', program,
+                    '-o', temp / 'registration'], check=True)
+    for count in range(1, 9):
+        for scenario in ('last', 'all'):
+            subprocess.run([temp / 'registration', str(count), scenario], check=True)
+    print('PASS: 1..8 registrations, incomplete sets, concurrent completions and duplicates')
+
+
 def main():
     device = Path(__file__).resolve().parents[1]
     ctx = Context(cli.parser().parse_args(['status', '-D', str(device), '--os', '18', *sys.argv[1:]]))
@@ -127,10 +154,15 @@ def main():
         subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', ctx.soc.path / 'dts',
                         '-o', dtb, device / 'dts/oneplus13t.dts'], check=True)
         nodes = decode(devicetree.generate(dtb, ctx.board, unique_chip_id='123456789abcdef', data=True, trust=True))
+        psci = nodes['/device-tree/psci']
+        assert psci['compatible'] == b'arm,psci-1.0\0' and psci['method'] == b'smc\0'
+        args = payload.check_args(ctx.board['payload']['kernel_args']).split()
+        assert [arg for arg in args if arg.split('=')[0] == 'pagani-halt'] == ['pagani-halt=1']
         flags = {**os.environ, **kernel.xnu_env(ctx)}
         check_personalities(temp, objdir, nodes, flags.get('XNU_NATIVE_UFS') == '1',
                             flags.get('XNU_PAGANI_BATTERY') == '1', flags.get('XNU_PAGANI_BUTTONS') == '1')
         check_timer(temp, objdir, env, nodes)
+        check_registration(temp, ctx.tree, compiled)
         ids = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['reg'])[0] for i in range(8)]
         assert ids == [0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x10000, 0x10100]
         entries = ', '.join('{%d}' % phys for phys in ids)
@@ -152,7 +184,7 @@ int main(void) {
                           'topology_info = {8, {' + entries + '}};', 'int', lookup, main_c]))
         subprocess.run(['cc', '-Wall', '-Werror', source, '-o', temp / 'lookup'], check=True)
         subprocess.run([temp / 'lookup'], check=True)
-    print('PASS: 8 ADT affinities, 6+2 cluster lookup, Aff2 reset mask, single Clutch pset, 19.2 MHz / 625:12 timebase')
+    print('PASS: 8 ADT affinities, 6+2 cluster lookup, Aff2 reset mask, single Clutch pset, 19.2 MHz / 625:12 timebase, PSCI 1.0 SMC shutdown')
 
 
 if __name__ == '__main__':
