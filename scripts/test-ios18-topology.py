@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the Darwin 24 CPU lookup against the emitted ADT and the assembled reset entry."""
+"""Check Darwin 24 CPU discovery, reset and timer calibration against the emitted ADT."""
 import json
 import os
 from pathlib import Path
@@ -25,6 +25,45 @@ def preprocess(objdir, name, flags, env):
             command.append(arg)
     return subprocess.check_output(command + flags, cwd=record['directory'], env=env, text=True,
                                    stderr=subprocess.DEVNULL)
+
+
+def check_timer(temp, objdir, env, nodes):
+    pexpert = objdir.parents[1] / 'pexpert/DEVELOPMENT'
+    asm = subprocess.check_output(['llvm-objdump', '-d', '--disassemble-symbols=_pe_identify_machine',
+                                   pexpert / 'pe_identify_machine.o'], text=True)
+    assert re.search(r'\bmrs\s+x\d+, CNTFRQ_EL0\b', asm)
+    frequencies = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['timebase-frequency'])[0]
+                   for i in range(8)]
+    assert frequencies == [19200000] * 8
+    # Exercise the actual platform callback and XNU's ticks-to-nanoseconds calculation.
+    setup = preprocess(pexpert, 'pe_init', ['-E', '-P'], env)
+    clock = preprocess(objdir, 'rtclock', ['-E', '-P'], env)
+    dispatch = re.search(r'PE_call_timebase_callback\(void\)\s*\{.*?\n\}', setup, re.S).group()
+    calibrate = re.search(r'timebase_callback\(struct timebase_freq_t \* freq\)\s*\{.*?\n\}', clock, re.S).group()
+    source = temp / 'timer.c'
+    source.write_text('''#include <stdint.h>
+#include <assert.h>
+#include <stdlib.h>
+static void panic(const char *format, ...) { (void)format; abort(); }
+static struct { unsigned long timebase_frequency_hz; } gPEClockFrequencyInfo;
+struct timebase_freq_t { unsigned long timebase_num, timebase_den; };
+static void (*gTimebaseCallback)(struct timebase_freq_t *);
+static struct {
+    struct { uint32_t numer, denom; } rtc_timebase_const;
+    uint32_t rtc_sec_divisor, rtc_usec_divisor;
+} RTClockData;
+static void
+''' + calibrate + '\nstatic void\n' + dispatch + '''
+int main(void) {
+    gPEClockFrequencyInfo.timebase_frequency_hz = BOARD_COUNTER_HZ;
+    gTimebaseCallback = timebase_callback;
+    PE_call_timebase_callback();
+    assert(RTClockData.rtc_sec_divisor == BOARD_COUNTER_HZ);
+    assert(RTClockData.rtc_timebase_const.numer == 625 && RTClockData.rtc_timebase_const.denom == 12);
+}
+''')
+    subprocess.run(['cc', '-Wall', '-Werror', f'-DBOARD_COUNTER_HZ={frequencies[0]}', source, '-o', temp / 'timer'], check=True)
+    subprocess.run([temp / 'timer'], check=True)
 
 
 def main():
@@ -54,6 +93,7 @@ def main():
         subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', ctx.soc.path / 'dts',
                         '-o', dtb, device / 'dts/oneplus13t.dts'], check=True)
         nodes = decode(devicetree.generate(dtb, ctx.board, unique_chip_id='123456789abcdef', data=True, trust=True))
+        check_timer(temp, objdir, env, nodes)
         ids = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['reg'])[0] for i in range(8)]
         assert ids == [0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x10000, 0x10100]
         entries = ', '.join('{%d}' % phys for phys in ids)
@@ -75,7 +115,7 @@ int main(void) {
                           'topology_info = {8, {' + entries + '}};', 'int', lookup, main_c]))
         subprocess.run(['cc', '-Wall', '-Werror', source, '-o', temp / 'lookup'], check=True)
         subprocess.run([temp / 'lookup'], check=True)
-    print('PASS: 8 ADT affinities, 6+2 cluster lookup, Aff2 reset mask and single Clutch processor set')
+    print('PASS: 8 ADT affinities, 6+2 cluster lookup, Aff2 reset mask, single Clutch pset, 19.2 MHz / 625:12 timebase')
 
 
 if __name__ == '__main__':

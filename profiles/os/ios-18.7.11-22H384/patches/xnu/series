@@ -1,4 +1,7 @@
 darwin24-machine-build.patch
+arch:../../../patches/xnu/native-4k-bootstrap-capacity.patch
+pagani-bootstrap-window.patch
+arch:../../../patches/xnu/native-arch-timer-frequency.patch
 soc:patches/xnu/sm8750-smp-darwin24.patch
 source-pthread-bootstrap.patch
 device:patches/xnu/phone-app-exec-count.patch

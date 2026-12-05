@@ -1,0 +1,14 @@
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -114,6 +114,11 @@
+  * 2 L1 tables (Linear KVA and V=P), plus 2*16 L2 tables map up to (16*64GB) 1TB of DRAM
+  * Upper limit on how many pages can be consumed by bootstrap page tables
+  */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
++#elif defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_16K_PG__
++/* Pagani's loader accepts up to 8 GiB. Each root can need nine L2 pages
++ * if the window crosses an extra 1 GiB boundary. Keep the same pool as
++ * the board's Darwin 23 kernel, including room for its early framebuffer. */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+ /* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.

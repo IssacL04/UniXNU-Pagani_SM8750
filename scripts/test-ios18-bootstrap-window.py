@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Execute Darwin 24's compiled 4 KiB bootstrap mapping on a host with Unicorn 2."""
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+import struct
+import subprocess
+import sys
+import tempfile
+
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
+from unicorn.arm64_const import (UC_ARM64_REG_PC, UC_ARM64_REG_X0, UC_ARM64_REG_X22,
+                                 UC_ARM64_REG_X23, UC_ARM64_REG_X24, UC_ARM64_REG_X25)
+
+PAGE, BLOCK, GIB = 4096, 2 << 20, 1 << 30
+CODE, POOL = 0x400000, 0x1000000
+
+
+def bootstrap_code(tree, work):
+    gen = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT'
+    record = json.loads((gen / 'start.o.json').read_text().strip().rstrip(','))
+    sys.path.insert(0, str(tree / 'scripts'))
+    compile_command = runpy.run_path(str(tree / 'scripts/build-arm-platform.py'))['compile_command']
+    labelled = work / 'start-labels.o'
+    subprocess.run([*compile_command(record, record['file'], labelled), '-Wa,-L'], cwd=record['directory'], check=True)
+    for obj in (gen / 'start.o', labelled):
+        binary = work / (obj.stem + '.bin')
+        subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__text={binary}', obj, work / 'copy.o'], check=True)
+    code = (work / 'start.bin').read_bytes()
+    if code != (work / 'start-labels.bin').read_bytes():
+        raise ValueError('labelled assembly differs from the production start.o')
+    symbols = subprocess.check_output(['llvm-nm', '-an', labelled], text=True)
+    labels = {name: int(addr, 16) for addr, name in re.findall(r'^(\w+) t (L\w+)$', symbols, re.M)}
+    asm = subprocess.check_output(['llvm-objdump', '--macho', '-d', '--no-show-raw-insn', labelled], text=True)
+    clear = re.search(r'^\s*([0-9a-f]+):\s+mov\s+x0, #0x0\n\s*[0-9a-f]+:\s+mov\s+x1, x25$', asm, re.M)
+    header = re.search(r'^\s*([0-9a-f]+):\s+adrp\s+x0, __mh_execute_header@PAGE$', asm, re.M)
+    if not clear or not header:
+        raise ValueError('missing bootstrap clear or Mach header reference in start.o')
+    pool_size = int(re.search(r'^#define BOOTSTRAP_TABLE_BYTES (\d+)$', (gen / 'assym.s').read_text(), re.M)[1])
+    return code, (int(clear[1], 16), int(header[1], 16)), (labels['Lkernelcache_base_found'],
+                                                           labels['Lbootstrap_tables_ready']), pool_size
+
+
+def verify_tables(data, physical, virtual, size, header_offset):
+    # Reconstruct both roots and every expected 2 MiB leaf. All other entries must be zero.
+    expected = bytearray(len(data))
+    used = {POOL, POOL + PAGE}
+    for root, base in ((0, physical), (PAGE, virtual)):
+        for offset in range(header_offset, size, BLOCK):
+            va = base + offset
+            slot = root + 8 * ((va >> 30) & 511)
+            entry, = struct.unpack_from('<Q', data, slot)
+            child = entry & ~4095
+            if not POOL + 2 * PAGE <= child < POOL + len(data) or entry != (child | 3):
+                raise ValueError('L1 descriptor does not reference a table in the reserved pool')
+            if expected[slot:slot + 8] == bytes(8):
+                if child in used:
+                    raise ValueError('two L1 entries share an L2 page')
+                used.add(child)
+                struct.pack_into('<Q', expected, slot, entry)
+            # The board uses outer-shareable normal memory, AF and EL0 execute-never.
+            leaf = (physical + offset) | (1 << 54) | 0x601
+            struct.pack_into('<Q', expected, child - POOL + 8 * ((va >> 21) & 511), leaf)
+    if expected != data:
+        raise ValueError('bootstrap mappings or unused table entries differ from the handoff')
+    return len(used)
+
+
+def run_case(code, clear, mapping, pool_size, physical, virtual, size, header_offset):
+    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    cpu.mem_map(CODE, (len(code) + PAGE - 1) & -PAGE, UC_PROT_READ | UC_PROT_EXEC)
+    cpu.mem_write(CODE, code)
+    cpu.mem_map(POOL, pool_size, UC_PROT_READ | UC_PROT_WRITE)
+    cpu.mem_write(POOL, bytes([0xa5]) * pool_size)
+    cpu.reg_write(UC_ARM64_REG_X25, POOL)
+    cpu.emu_start(CODE + clear[0], CODE + clear[1], count=1000000)
+    if cpu.reg_read(UC_ARM64_REG_PC) != CODE + clear[1] or any(cpu.mem_read(POOL, pool_size)):
+        raise ValueError('assembly did not clear the complete pool')
+    # Resume after the kernelcache header lookup with the two bases supplied by DarwinBoot.
+    for reg, value in ((UC_ARM64_REG_X0, physical + header_offset), (UC_ARM64_REG_X22, virtual),
+                       (UC_ARM64_REG_X23, physical), (UC_ARM64_REG_X24, size)):
+        cpu.reg_write(reg, value)
+    cpu.emu_start(CODE + mapping[0], CODE + mapping[1], count=1000000)
+    if cpu.reg_read(UC_ARM64_REG_PC) != CODE + mapping[1]:
+        raise ValueError('valid loader window did not reach the bootstrap table barrier')
+    pages = verify_tables(cpu.mem_read(POOL, pool_size), physical, virtual, size, header_offset)
+    print(f'PASS: {size >> 20} MiB, header offset {header_offset:#x}, {pages}/{pool_size // PAGE} pages')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tree', type=Path, required=True, help='assembled Darwin 24 kernel build tree')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        compiled = bootstrap_code(args.tree.resolve(), Path(directory))
+    for window in (256 << 20, 4 * GIB, 8 * GIB):
+        run_case(*compiled, 0x980000000, 0xfffffff000000000, window, 0)
+        run_case(*compiled, 0x980200000, 0xfffffff03fe00000, window, 0)
+        run_case(*compiled, 0x980200000, 0xfffffff03fe00000, window, 32 << 20)
