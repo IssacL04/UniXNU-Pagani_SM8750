@@ -55,28 +55,42 @@ def match_donor(data, signatures, getter_index, family, base, *, instance_bytes=
     const = next(s for s in member.segments if s['name'] == '__DATA_CONST')
     text = next(s for s in member.segments if s['name'] == '__TEXT_EXEC')
     starts = member.function_starts()
-    class_references = set()
+    initializers = set()
     registrations = set()
     for start, end in zip(starts, starts[1:] + [text['va'] + text['filesize']]):
         code = donor.read(start, end - start)
         calls, refs, _ = scan(code, start)
         named = [at for at, target, kind in refs if kind == 'add' and member.cstring(target) == base]
-        if named:
-            class_references.update(target for _, target, _ in refs)
-        if instance_bytes is not None:
-            for at in named:
-                # OSMetaClass(this, name, super, sizeof(class)): the 22H384 constructors
-                # load the name into x1, the superclass into x2 and the byte count into w3.
-                if at + 20 > end:
-                    continue
-                name, page, load, size = struct.unpack_from('<4I', code, at - start)
-                if (name & 0xffc003ff, page & 0x9f00001f, load & 0xffc003ff, size & 0xffe0001f) != (
-                        0x91000021, 0x90000002, 0xf9400042, 0x52800003):
-                    continue
+        for at in named:
+            if at + 20 > end:
+                continue
+            name, page, load, size = struct.unpack_from('<4I', code, at - start)
+            if name & 0xffc003ff != 0x91000021:  # add x1, x1, name@PAGEOFF
+                continue
+            # OSMetaClass(this, name, super, sizeof(class)). External superclasses
+            # use a GOT load, while classes in the same family use a direct address.
+            if (page & 0x9f00001f == 0x90000002 and load & 0xffc003ff in (0xf9400042, 0x91000042)
+                    and size & 0xffe0001f == 0x52800003):
                 registrations.update((target, (size >> 5) & 0xffff)
                                      for site, target, link in calls if link and site == at + 16)
-    if instance_bytes is not None and (len(registrations) != 1 or {size for _, size in registrations} != {instance_bytes}):
-        raise ValueError(f'{base}: registered instance size differs from public {instance_bytes}-byte layout')
+            # A static initializer can register multiple classes. Bind the getter to
+            # the address passed as "this" for this name, not every address it uses.
+            address = next((value for site, value, kind in refs if site == at - 8 and kind == 'add'), None)
+            call = next(((site, target) for site, target, link in calls if link and at < site <= at + 24), None)
+            if address is not None and call:
+                site, target = call
+                reg = struct.unpack_from('<I', code, at - start - 8)[0] & 31
+                args = struct.iter_unpack('<I', code[at - start + 4:site - start])
+                if reg == 0 or (reg == 19 and (0xaa1303e0,) in args):  # mov x0, x19
+                    initializers.add((target, address))
+    if len(registrations) != 1:
+        raise ValueError(f'{base}: could not identify a single donor metaclass constructor and size')
+    constructor, registered_size = registrations.pop()
+    if instance_bytes is not None and registered_size != instance_bytes:
+        raise ValueError(f'{base}: donor registers {registered_size} bytes, public layout is {instance_bytes}')
+    class_references = {address for target, address in initializers if target == constructor}
+    if len(class_references) != 1:
+        raise ValueError(f'{base}: expected one named metaclass passed to the constructor')
     fixups = donor.fixups()
     matches = 0
     for start, fixup in fixups.items():

@@ -21,6 +21,8 @@ HID_REV = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'
 GRAPHICS_REV = '4d3fd008c80d1414c9da8f02ea67d534b47158c2'
 DONOR_SHA256 = '557ccde6e0a233594a7328df5177a77c2976e23e4c5dbb6132829bc0ed50fb70'
 HID_BASE_BYTES = 208
+ELEMENT_SIZES = {'IOHIDElement': 32, 'IOHIDElementContainer': 24, 'IOHIDDeviceElementContainer': 32,
+                 'IOHIDElementPrivate': 232, 'IOHIDEventQueue': 152, 'IOHIDReportElementQueue': 168}
 
 
 def pinned_source(name, revision):
@@ -65,19 +67,72 @@ def compile_hid(work, hid, graphics, inputs, device):
     objdir = TREE / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     compile_command = runpy.run_path(str(TREE / 'scripts/build-arm-platform.py'))['compile_command']
     spi = TREE / 'drivers/QcomGeniSpi'
+    system = hid / 'IOHIDSystem'
+    parser_files = subprocess.check_output(['git', '-C', hid, 'ls-tree', '-r', '--name-only', 'HEAD',
+                                            'IOHIDSystem/IOHIDDescriptorParser'], text=True).splitlines()
+    parser_sources = [hid / name for name in parser_files if name.endswith('.c')]
+    # IOHIDElement and IOHIDElementPrivate share one translation unit.
+    elements = [hid / 'IOHIDFamily' / (name + '.cpp') for name in ELEMENT_SIZES if name != 'IOHIDElement']
+    debug = hid / 'IOHIDFamily/IOHIDDebug.c'
+    layout = work / 'hid-element-layout.h'
+    layout.write_text(''.join(f'#include <IOKit/hid/{name}.h>\nstatic_assert(sizeof({name}) == {size});\n'
+                              for name, size in ELEMENT_SIZES.items()))
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
-             [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp', FIXTURES / 'pagani-hid-abi.cpp']),
-            ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c'])):
+             [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
+              FIXTURES / 'pagani-hid-abi.cpp', *elements]),
+            ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
+                                                *parser_sources, debug])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
         for source in sources:
             obj = work / (source.stem + '.o')
             cmd = compile_command(record, source, obj)
+            if source.name == 'pagani-hid-abi.cpp':
+                cmd.extend(['-include', layout])
+            if source.is_relative_to(hid) or source.name == 'pagani-hid-abi.cpp':
+                cmd.extend(['-I', hid / 'IOHIDFamily', '-I', system / 'IOKit/hidsystem'])
+            if source.name == 'IOHIDElementPrivate.cpp':
+                # Published wire IDs from AppleHIDUsageTables.h, IOHIDFamily-1035.70.7.
+                # The vendor table shipped by 2238.120.5 omits these declarations.
+                cmd.extend(['-DkHIDPage_AppleVendor=0xff00', '-DkHIDUsage_AppleVendor_Message=0x23',
+                            '-DkHIDUsage_AppleVendor_Payload=0x25'])
             subprocess.run([*cmd, '-I', include, '-I', inputs, '-I', spi, '-I', TREE / 'kits/Sm8750Platform',
                             '-I', device / 'package', '-idirafter', sdk / 'usr/include',
                             f'-fdebug-prefix-map={work}=pagani-hid-generated', f'-DPAGANI_DONOR_HID_BYTES={HID_BASE_BYTES}'],
                            cwd=record['directory'], check=True)
             check_object(obj.read_bytes(), source.name)
+    return [work / (source.stem + '.o') for source in [*parser_sources, debug, *elements]]
+
+
+def archive_reports(work, objects, donor):
+    archive = work / 'libIOHIDReportSupport.a'
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], env=dict(os.environ, ZERO_AR_DATE='1'), check=True)
+    # Start at the factory used by IOHIDDevice and let ld extract members by reference.
+    linked = work / 'element-report-link.o'
+    factory = '__ZN27IOHIDDeviceElementContainer14withDescriptorEPvyP11IOHIDDevice'
+    subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', '18.0', '18.0',
+                    '-u', factory, '-o', linked, archive], check=True)
+    check_object(linked.read_bytes(), linked.name)
+    definitions = set(subprocess.check_output(['xcrun', 'nm', '-jgU', linked], text=True).splitlines())
+    imports = subprocess.check_output(['xcrun', 'nm', '-ju', linked], text=True).splitlines()
+    parser_calls = {name for name in subprocess.check_output(
+        ['xcrun', 'nm', '-ju', work / 'IOHIDElementContainer.o'], text=True).splitlines() if name.startswith('_HID')}
+    required = {factory, '__HIDLogCategory', *parser_calls, *(f'__ZTV{len(name)}{name}' for name in ELEMENT_SIZES)}
+    family_imports = sorted(name for name in imports if 'HID' in name)
+    delivery = '__ZN18IOHIDLibUserClient14processElementEP18_IOHIDElementValueP23IOHIDReportElementQueue'
+    if not parser_calls or required - definitions or set(family_imports) - {delivery}:
+        raise ValueError(f'incomplete HID report link: missing {sorted(required - definitions)}, imports {family_imports}')
+    layouts = {}
+    for name, size in ELEMENT_SIZES.items():
+        obj = work / (('IOHIDElementPrivate' if name == 'IOHIDElement' else name) + '.o')
+        slots = object_slots(obj, f'__ZTV{len(name)}{name}')
+        getter, = [i for i, (symbol, _) in enumerate(slots) if symbol == f'__ZNK{len(name)}{name}12getMetaClassEv']
+        match_donor(donor, [signature for _, signature in slots], getter, 'com.apple.iokit.IOHIDFamily', name,
+                    instance_bytes=size)
+        layouts[name] = dict(instance_bytes=size, authenticated_slots=len(slots))
+    return archive, dict(members=[obj.name for obj in objects], element_classes=layouts,
+                         resolved_parser_calls=sorted(parser_calls), remaining_family_imports=family_imports,
+                         sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
 
 
 def check_reports(work, hid, device, inputs):
@@ -229,7 +284,8 @@ def main():
     graphics = pinned_source('IOGraphics', GRAPHICS_REV)
     with tempfile.TemporaryDirectory(dir=build) as folder:
         work = Path(folder)
-        compile_hid(work, hid, graphics, inputs, device)
+        report_objects = compile_hid(work, hid, graphics, inputs, device)
+        report_archive, report_support = archive_reports(work, report_objects, donor)
         obj = work / 'PaganiButtons.o'
         slots = object_slots(obj, '__ZTV13PaganiButtons')
         probe = object_slots(work / 'pagani-hid-abi.o', '__ZTV17PaganiHidAbiProbe')
@@ -263,7 +319,7 @@ def main():
         output = TREE / 'build/pagani-input'
         output.mkdir(exist_ok=True)
         result = dict(hid_revision=HID_REV, graphics_revision=GRAPHICS_REV, kernelcache_sha256=DONOR_SHA256,
-                      kernel_target=TRIPLE, authenticated_virtual_slots=len(slots),
+                      kernel_target=TRIPLE, authenticated_virtual_slots=len(slots), report_support=report_support,
                       buttons_class='PaganiButtons', base_instance_bytes=HID_BASE_BYTES, event_driver=keyboard['IOClass'],
                       buttons_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
                       touch_class='PaganiTouch', touch_provider='PaganiGeniTouchController', mapper_nub='qup1-dma',
@@ -280,8 +336,10 @@ def main():
         temp_report.write_text(json.dumps(result, indent=2) + '\n')
         archive.replace(output / archive.name)
         touch_archive.replace(output / touch_archive.name)
+        report_archive.replace(output / report_archive.name)
         temp_report.replace(report)
-    print('PASS: native HID archives, 207 authenticated slots, TouchComm v1/v2 and 1024 contact subsets through IOHIDEventDriver')
+    print(f'PASS: native HID archives, {len(report_objects)} report objects, {len(ELEMENT_SIZES)} donor class layouts, '
+          '207 IOHIDDevice slots, TouchComm v1/v2 and 1024 contact subsets through IOHIDEventDriver')
 
 
 if __name__ == '__main__':
