@@ -189,7 +189,7 @@ early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff009083
 
 [os_overrides."ios-18.7.11-22H384".payload]
 title = "OnePlus 13T iOS 18.7.11"
-kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "native-ufs-root=1", "pagani-battery=1", "pagani-halt=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
+kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "native-ufs-root=1", "pagani-battery=1", "pagani-halt=1", "pagani-rtc=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
 static_trust_cache_member = "094-31934-044.dmg.aea.trustcache"
 trust_cache_sha256 = ["213bbb68da430b845e87b12e40c9e3c3d9ac73cfc23e8e3fc561a86800f9223b"]
 
@@ -199,6 +199,10 @@ dram_from_loader = true
 loader_random_seed_bytes = 64
 chip_id = "0x8020"
 root_match_volume_uuid = "D38FFE6A-C933-4C2C-BDE0-CCCDC3889156"
+
+[os_overrides."ios-18.7.11-22H384".adt.chosen.u32]
+# Earliest possible image time, taken from the pinned donor kernel's build stamp (2026-07-22 03:50:11 UTC).
+pagani-build-time = 1784692211
 
 [os_overrides."ios-18.7.11-22H384".userdata]
 base_mib = 10240

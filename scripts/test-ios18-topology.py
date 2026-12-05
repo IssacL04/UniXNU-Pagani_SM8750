@@ -130,6 +130,40 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, famil
           f'touch {"enabled" if touch else "off"}, UFS root {"enabled" if ufs else "off"}, native storage personalities {2 if family_plist else 0}')
 
 
+def disassemble(obj, symbol):
+    return subprocess.check_output(['llvm-objdump', '-dr', '--disassemble-symbols=' + symbol, obj], text=True)
+
+
+def check_calendar(tree, nodes, args, capture):
+    assert [arg for arg in args if arg.split('=')[0] == 'pagani-rtc'] == ['pagani-rtc=1']
+    assert nodes['/device-tree/chosen']['pagani-build-time'] == struct.pack('<I', 1784692211)
+    # XNU waits for IORTC before it initializes the calendar through the platform expert.
+    kernel = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOStartIOKit.cpo'
+    platform = tree / 'build/armdt-platform/ArmDTPlatform.o'
+    assert b'IORTC\0' in kernel.read_bytes() and b'IORTC\0' in platform.read_bytes()
+
+    init = disassemble(kernel, '_IOKitInitializeTime')
+    assert init.index('waitForService') < init.index('_clock_initialize_calendar')
+    start = disassemble(platform, '__ZN13ArmDTPlatform5startEP9IOService')
+    read_clock = re.search(r'ARM64_RELOC_BRANCH26\s+(__ZL\d+rtcSeconds\w*)', start)[1]
+    sample = disassemble(platform, read_clock)
+    assert sample.index('rtcRead') < sample.index('publishResource')
+    print('PASS: Darwin 24 IORTC wait, board calendar, driver publication and donor build-time floor')
+    if capture.is_file():
+        hardware = devicetree.read_fdt(capture.read_bytes())
+        rtc, = [node for node in hardware.walk() if node.enabled() and 'qcom,pmk8350-rtc' in node.strings('compatible')]
+        arbiter = rtc.parent.parent
+        regions = dict(zip(arbiter.strings('reg-names'), devicetree.registers(arbiter), strict=True))
+        header = (tree / 'drivers/PaganiArmDTPlatform/PlatformRtc.h').read_text()
+        constants = {key: int(value, 16) for key, value in re.findall(r'^#define PRTC_(\w+) (0x[0-9a-fA-F]+)', header, re.M)}
+        reg = dict(zip(rtc.strings('reg-names'), rtc.cells('reg'), strict=True))
+        assert arbiter.scalar('qcom,ee') == 0 and constants['PPID'] == (rtc.parent.cells('reg')[0] << 8 | reg['rtc'] >> 8)
+        for name, prefix in [('core', 'CORE'), ('cnfg', 'CNFG'), ('obsrvr', 'OBS')]:
+            address, length = regions[name]
+            assert constants[prefix + '_BASE'] == address and 0 < constants[prefix + '_BYTES'] <= length
+        print('PASS: captured PMIC peripheral, SPMI observer and register windows match the platform driver')
+
+
 def check_timer(temp, objdir, env, nodes):
     pexpert = objdir.parents[1] / 'pexpert/DEVELOPMENT'
     asm = subprocess.check_output(['llvm-objdump', '-d', '--disassemble-symbols=_pe_identify_machine',
@@ -177,12 +211,12 @@ def check_registration(temp, tree, machine):
     helper = re.search(r'static void noteCpuRegistration .*?\n\}', src, re.S).group()
     obj = tree / 'build/armcpu/ArmCpu.o'
     for method in ('__ZN6ArmCpu5startEP9IOService', '__ZN6ArmCpu15finishSecondaryEv'):
-        code = subprocess.check_output(['llvm-objdump', '-dr', f'--disassemble-symbols={method}', obj], text=True)
+        code = disassemble(obj, method)
         registered = code.index('ARM64_RELOC_BRANCH26\t_ml_processor_register')
         after = code[registered:]
         outlined = re.search(r'ARM64_RELOC_BRANCH26\s+(\S+noteCpuRegistration\S*)', after)
         if outlined:
-            after = subprocess.check_output(['llvm-objdump', '-dr', '--disassemble-symbols=' + outlined[1], obj], text=True)
+            after = disassemble(obj, outlined[1])
         done = after.index('ARM64_RELOC_BRANCH26\t_ml_cpu_init_completed')
         assert '_gIOAllCPUInitializedKey' in after[done:]
     program = temp / 'registration.cpp'
@@ -232,6 +266,7 @@ def main():
         family_plist = ctx.tree / 'refer/IOStorageFamily/Info.plist' if ufs and flags.get('XNU_NATIVE_UFS_FAMILY_ARCHIVE') else None
         check_personalities(temp, objdir, nodes, ufs, flags.get('XNU_PAGANI_BATTERY') == '1',
                             flags.get('XNU_PAGANI_BUTTONS') == '1', flags.get('XNU_PAGANI_TOUCH') == '1', family_plist)
+        check_calendar(ctx.tree, nodes, args, device / 'sysinfo/live.dtb')
         check_timer(temp, objdir, env, nodes)
         check_registration(temp, ctx.tree, compiled)
         ids = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['reg'])[0] for i in range(8)]
