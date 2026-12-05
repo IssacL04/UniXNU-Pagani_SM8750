@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read the SMMU resources back from a PKX110 FAT payload and exercise the ArmCpu SPI implementation."""
 from pathlib import Path
+import json
 import re
 import runpy
 import struct
@@ -54,8 +55,63 @@ def check_handoff(nodes, stock):
     assert cells(ipcc['#mbox-cells']) == (2,)
     assert cells(ipcc['interrupts']) == (0, 229, 4)
     assert gic['phandle'] != bytes(4)
+    assert gic['AAPL,phandle'] == gic['phandle']
+    wrapper, = (n for n in stock.walk() if n.name == 'qcom,qupv3_1_geni_se@ac0000')
+    group = nodes[bus + 'qup1-dma']
+    assert group['AAPL,phandle'] == group['phandle'] != nodes[bus + 'adsp-sensor-dma']['AAPL,phandle']
+    engines = {'qup1-i2c0': 'i2c@a80000', 'qup1-i2c3': 'i2c@a8c000', 'qup1-spi4': 'spi@a90000',
+               'qup1-spi5': 'spi@a94000', 'qup1-uart7': 'qcom,qup_uart@a9c000'}
+    active = {n.name: n for n in wrapper.children if n.enabled()}
+    assert set(engines.values()) == set(active)
+    resources = {name: active[stock_name] for name, stock_name in engines.items()}
+    resources['qup1-dma'] = wrapper
+    for name, source in resources.items():
+        target = nodes[bus + name]
+        offset, size = struct.unpack('<QQ', target['reg'])
+        assert bus_start <= offset and offset + size <= bus_start + span
+        assert [(base + offset - bus_start, size)] == devicetree.registers(source)
+        assert source.strings('compatible')[0].encode() in target['compatible'].split(b'\0')
+        if name in engines:
+            assert target['iommu-parent'] == group['phandle'] and target['interrupt-parent'] == gic['phandle']
+            assert cells(target['interrupts']) == tuple(source.cells('interrupts'))
+    assert cells(group['iommus']) == (cells(smmu['phandle'])[0], *wrapper.cells('iommus')[1:])
     print('PASS: FAT readback matches PKX110 register windows, fault interrupt order, firmware handoff and 41 ACTLR entries', flush=True)
     return [gic['phandle'], smmu['interrupt-parent'], smmu['interrupts'], ipcc['interrupts']]
+
+
+def check_iokit(temp, tree, nodes):
+    kernel = tree / '.cache/xnu-work/iokit'
+    dt = (kernel / 'Kernel/IODeviceTreeSupport.cpp').read_text()
+    mapper = (kernel / 'Kernel/IOMapper.cpp').read_text()
+    fixture = (DEVICE / 'scripts/fixtures/ios18-iokit-providers.cpp').read_text()
+    def routines(source, names):
+        return '\n'.join(re.search(r'^[^\n{};]+\n' + re.escape(name) + r'\([^;{]*\)\n\{.*?^\}',
+                                   source, re.M | re.S).group() for name in names)
+    dt_names = ['AddPHandle', 'FindPHandle', 'GetUInt32', 'IODTFindInterruptParent',
+                'IODTInterruptControllerName', 'IODTGetICellCounts', 'IODTMapOneInterrupt']
+    fixture = fixture.replace('/* KERNEL INTERRUPT ROUTINES */', routines(dt, dt_names))
+    fixture = fixture.replace('/* KERNEL MAPPER ROUTINES */', routines(mapper, ['IOMapper::start', 'IOMapper::copyMapperForDeviceWithIndex']))
+    keys = dict(re.findall(r'(gIODT\w+Key)\s*=\s*OSSymbol::withCStringNoCopy\(\s*"([^"]+)"', dt))
+    header = (kernel / 'IOKit/IOKitKeys.h').read_text()
+    keys['gIOMapperIDKey'] = re.search(r'#define\s+kIOMapperIDKey\s+"([^"]+)"', header).group(1)
+    declarations = [f'static auto *{key} = OSSymbol::withCString({json.dumps(value)});'
+                    for key, value in keys.items() if key in fixture]
+    fixture = fixture.replace('/* KERNEL KEYS */', '\n'.join(declarations))
+    properties = []
+    for path, props in nodes.items():
+        if not path.startswith('/device-tree/arm-io/'):
+            continue
+        for k in ('AAPL,phandle', 'phandle', 'reg', 'interrupts', 'interrupt-parent', 'interrupt-controller',
+                  '#interrupt-cells', '#address-cells', 'iommu-parent', 'iommu-id'):
+            if k in props:
+                words = ', '.join(str(v) for v in cells(props[k]))
+                properties.append(f'devices[{json.dumps(path.split("/")[-1])}].data({json.dumps(k)}, {{{words}}});')
+    source = temp / 'iokit.cpp'
+    source.write_text(fixture.replace('/* FAT PROPERTIES */', '\n'.join(properties)))
+    exe = temp / 'iokit'
+    subprocess.run(['c++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-fno-sanitize-recover=all', source, '-o', exe], check=True)
+    subprocess.run([exe], timeout=30, check=True)
 
 
 def exercise(temp, tree, data):
@@ -94,6 +150,7 @@ def main():
         nodes = decode(subprocess.check_output(['mtype', '-i', image, '::/kernel.macho.adt']))
         live = devicetree.read_fdt((DEVICE / 'sysinfo/live.dtb').read_bytes())
         exercise(temp, ctx.tree, check_handoff(nodes, live))
+        check_iokit(temp, ctx.tree, nodes)
 
 
 if __name__ == '__main__':

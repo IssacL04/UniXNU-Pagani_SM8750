@@ -24,20 +24,54 @@
     phy-names = "usb2-phy";
 };
 / {
-    adsp-sensor-dma {
+    sensor_dma: adsp-sensor-dma {
         compatible = "oneplus,pkx110-adsp-sensor-dma";
         unixnu,adt-name = "adsp-sensor-dma";
+        AAPL,phandle = <&sensor_dma>;
         // PKX110 ADSP compute-cb@2, pd-type 3. Both masked streams share one domain.
         iommus = <&smmu 0x1004 0x80>, <&smmu 0x1044 0x20>;
         qcom,fastrpc-context-bank = <4>;
         dma-coherent;
     };
-    qup1-dma {
-        // All active serial engines in this wrapper share one DMA stream.
-        compatible = "oneplus,pkx110-qup1-dma";
-        unixnu,adt-name = "qup1-dma";
-        iommus = <&smmu 0xa3 0>;
-        qcom,iommu-geometry = <0 0x40000000 0 0x10000000>;
-        dma-coherent;
-    };
+};
+
+// The five enabled clients inherit one stream from the physical QUP1 wrapper.
+&qup1 {
+    status = "okay";
+    compatible = "oneplus,pkx110-qup1-dma", "qcom,geni-se-qup";
+    unixnu,adt-name = "qup1-dma";
+    qcom,iommu-geometry = <0 0x40000000 0 0x10000000>;
+};
+&qup1_se0 {
+    status = "okay";
+    compatible = "qcom,i2c-geni";
+    unixnu,adt-name = "qup1-i2c0";
+    iommu-parent = <&qup1>;
+};
+&qup1_se3 {
+    status = "okay";
+    compatible = "qcom,i2c-geni";
+    unixnu,adt-name = "qup1-i2c3";
+    iommu-parent = <&qup1>;
+};
+&qup1_se4 {
+    status = "okay";
+    compatible = "qcom,spi-geni";
+    unixnu,adt-name = "qup1-spi4";
+    iommu-parent = <&qup1>;
+    reg-names = "se_phys";
+};
+&qup1_se5 {
+    status = "okay";
+    compatible = "qcom,spi-geni";
+    unixnu,adt-name = "qup1-spi5";
+    iommu-parent = <&qup1>;
+    reg-names = "se_phys";
+};
+&qup1_se7 {
+    status = "okay";
+    compatible = "qcom,geni-debug-uart";
+    unixnu,adt-name = "qup1-uart7";
+    iommu-parent = <&qup1>;
+    reg-names = "se_phys";
 };
