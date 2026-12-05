@@ -49,6 +49,13 @@ def main():
     assert (gic, trigger) == (0, 4)
     channels = {ch.strings('qcom,glink-channels')[0]: ch for ch in glink.children if 'qcom,glink-channels' in ch.properties}
     assert channels['IPCRTR'].cells('qcom,no-wake-svc') == [400] and 'PMIC_RTR_ADSP_APPS' in channels
+    rpc = channels['fastrpcglink-apps-dsp']
+    assert rpc.strings('label') == ['adsp'] and rpc.cells('qcom,intents') == [385, 64]
+    bank, = (child for child in rpc.children if child.cells('pd-type') == [3])
+    handle, sid, mask, other, alias, alias_mask = bank.cells('iommus')
+    assert handle == other and handles[handle].scalar('#iommu-cells') == 2
+    assert (sid, mask, alias, alias_mask) == (0x1004, 0x80, 0x1044, 0x20)
+    assert bank.scalar('reg') == 4 and 'dma-coherent' in bank.properties
     cx, mx = (handles[dsp.scalar(key)].parent for key in ('cx-supply', 'mx-supply'))
     assert (cx.strings('qcom,resource-name'), mx.strings('qcom,resource-name')) == (['lcx.lvl'], ['lmx.lvl'])
     drv = cx.parent

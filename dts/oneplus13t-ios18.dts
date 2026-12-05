@@ -23,6 +23,14 @@
     phy-names = "usb2-phy";
 };
 / {
+    adsp-sensor-dma {
+        compatible = "oneplus,pkx110-adsp-sensor-dma";
+        unixnu,adt-name = "adsp-sensor-dma";
+        // PKX110 ADSP compute-cb@2, pd-type 3. Both masked streams share one domain.
+        iommus = <&smmu 0x1004 0x80>, <&smmu 0x1044 0x20>;
+        qcom,fastrpc-context-bank = <4>;
+        dma-coherent;
+    };
     qup1-dma {
         compatible = "oneplus,pkx110-qup1-dma";
         unixnu,adt-name = "qup1-dma";

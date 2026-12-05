@@ -85,6 +85,15 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, motio
         if enabled:
             service = entry(name)
             assert service['IOProviderClass'] == platform['IOClass'] and service['IOMatchCategory'] == name
+    sensor_domain = nodes['/device-tree/arm-io/adsp-sensor-dma']
+    sensor_smmu, = struct.unpack('<I', nodes['/device-tree/arm-io/apps-smmu']['phandle'])
+    assert struct.unpack('<6I', sensor_domain['iommus']) == (sensor_smmu, 0x1004, 0x80, sensor_smmu, 0x1044, 0x20)
+    assert sensor_domain['dma-coherent'] == b'' and sensor_domain['qcom,fastrpc-context-bank'] == struct.pack('<I', 4)
+    assert any(e['IOClass'] == 'PaganiSensorFiles' for e in entries) == (motion and adsp)
+    if motion and adsp:
+        files = entry('PaganiSensorFiles')
+        assert files['IOProviderClass'] == 'IOMapper' and files['IOMatchCategory'] == 'PaganiSensorFiles'
+        assert files['IOParentMatch'] == {'IOProviderClass': 'IOPlatformDevice', 'IONameMatch': 'adsp-sensor-dma'}
     assert any(e['IOClass'] == 'PaganiTouch' for e in entries) == touch
     assert any(e['IOClass'] == 'PaganiGeniTouchController' for e in entries) == touch
     smmu = nodes['/device-tree/arm-io/apps-smmu']

@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,102 @@
+@@ -34,6 +34,108 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -64,6 +64,12 @@
 +    "     'IOClass'         = PaganiMotionHub;"
 +    "     'IOProviderClass' = ArmDTPlatform;"
 +    "     'IOMatchCategory' = PaganiMotionHub;"
++    "   },"
++    "   {"
++    "     'IOClass' = PaganiSensorFiles;"
++    "     'IOProviderClass' = IOMapper;"
++    "     'IOParentMatch' = { 'IOProviderClass' = IOPlatformDevice; 'IONameMatch' = 'adsp-sensor-dma'; };"
++    "     'IOMatchCategory' = PaganiSensorFiles;"
 +    "   },"
 +#endif
 +#if defined(XNU_PAGANI_MOTION) && XNU_PAGANI_MOTION

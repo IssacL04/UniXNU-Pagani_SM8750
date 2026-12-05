@@ -98,16 +98,16 @@ def compile_hid(work, hid, graphics, inputs, device, sensors):
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
              [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
-              sensors / 'PaganiMotionDevice.cpp', sensors / 'PaganiMotionSession.cpp', sensors / 'PaganiMotionHub.cpp',
+              sensors / 'PaganiMotionDevice.cpp', sensors / 'PaganiMotionSession.cpp', sensors / 'PaganiMotionHub.cpp', sensors / 'PaganiSensorFiles.cpp',
               FIXTURES / 'pagani-hid-abi.cpp',
               *elements, *dispatch, *device_sources]),
             ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
-                                                *(sensors / (name + '.c') for name in MOTION_CORE), *parser_sources, debug])):
+                                                *(sensors / (name + '.c') for name in (*MOTION_CORE, 'SensorsPack', 'SensorsRpc')), *parser_sources, debug])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
         for source in sources:
             obj = work / (source.stem + '.o')
             cmd = compile_command(record, source, obj)
-            if source.name == 'PaganiMotionHub.cpp':
+            if source.name in ('PaganiMotionHub.cpp', 'PaganiSensorFiles.cpp'):
                 cmd.extend(['-I', TREE / 'drivers/PaganiAdsp'])
             if source.name == 'pagani-hid-abi.cpp':
                 cmd.extend(['-include', layout])
@@ -454,11 +454,16 @@ def main():
         subprocess.run(['xcrun', 'ar', 'rcs', motion_archive, *motion_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         hub_archive = work / 'libPaganiMotionHub.a'
         hub_obj = work / 'PaganiMotionHub.o'
-        subprocess.run(['xcrun', 'ar', 'rcs', hub_archive, hub_obj], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
+        rpc_objects = [work / (name + '.o') for name in ('PaganiSensorFiles', 'SensorsPack', 'SensorsRpc')]
+        subprocess.run(['xcrun', 'ar', 'rcs', hub_archive, hub_obj, *rpc_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         imports = set(subprocess.check_output(['xcrun', 'nm', '-uj', hub_obj], text=True).splitlines())
         expected = {'_pagani_adsp_qrtr_group_' + name for name in ('open', 'poll', 'send', 'close')}
         if {name for name in imports if name.startswith('_pagani_adsp_')} != expected:
             raise ValueError('motion hub lacks its native QRTR transport')
+        rpc_imports = set(subprocess.check_output(['xcrun', 'nm', '-uj', rpc_objects[0]], text=True).splitlines())
+        if {n for n in rpc_imports if n.startswith('_pagani_adsp_')} != {
+                '_pagani_adsp_channel_config', '_pagani_adsp_channel_generation', '_pagani_adsp_send_in_generation'}:
+            raise ValueError('sensor file service lacks its session-bound GLINK transport')
         touch_archive = work / 'libPaganiTouch.a'
         touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'PaganiGeniTouchController', 'S3910Geni', 'S3910', 'GeniSpi')]
         subprocess.run(['xcrun', 'ar', 'rcs', touch_archive, *touch_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
@@ -479,7 +484,8 @@ def main():
                                   authenticated_virtual_slots=len(motion),
                                   donor_sensor_personality=sensor_driver['IOPersonalityPublisher'],
                                   donor_sensor_usage_matches=sensor_matches, qrtr_provider_integrated=True,
-                                  hub_archive_sha256=hashlib.sha256(hub_archive.read_bytes()).hexdigest()),
+                                  hub_archive_sha256=hashlib.sha256(hub_archive.read_bytes()).hexdigest(),
+                                  hub_members=[obj.name for obj in (hub_obj, *rpc_objects)]),
                       touch_spi_model={'dma': True, 'touchcomm_versions': [1, 2]},
                       dma_lifecycle_cases=['clean', 'recovered', 'busy', 'reset', 'unmap'],
                       touch_contacts=10, touch_report_bytes=62, buttons_report_bytes=2,
