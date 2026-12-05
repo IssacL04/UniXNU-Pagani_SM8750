@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,95 @@
+@@ -34,6 +34,102 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -57,6 +57,13 @@
 +    "     'PrimaryUsagePage' = 13:32;"
 +    "     'PrimaryUsage'    = 4:32;"
 +    "     'DigitizerCollectionDispatch' = .true.;"
++    "   },"
++#endif
++#if defined(XNU_PAGANI_MOTION_HUB) && XNU_PAGANI_MOTION_HUB
++    "   {"
++    "     'IOClass'         = PaganiMotionHub;"
++    "     'IOProviderClass' = ArmDTPlatform;"
++    "     'IOMatchCategory' = PaganiMotionHub;"
 +    "   },"
 +#endif
 +#if defined(XNU_PAGANI_MOTION) && XNU_PAGANI_MOTION

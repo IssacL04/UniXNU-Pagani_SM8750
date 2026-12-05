@@ -66,7 +66,7 @@ def catalogue_entries(table):
     return entries
 
 
-def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, motion, family_plist):
+def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, motion, adsp, family_plist):
     obj = objdir.parents[1] / 'iokit/DEVELOPMENT/KernelConfigTables.cpo'
     section = temp / 'personalities'
     subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__cstring={section}', obj, temp / 'table.o'],
@@ -80,7 +80,7 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, motio
     root = nodes['/device-tree']['compatible'].rstrip(b'\0').split(b'\0')
     platform = entry('ArmDTPlatform')
     assert platform['IOProviderClass'] == 'IOPlatformExpertDevice' and platform['IONameMatch'].encode() in root
-    for name, enabled in [('PaganiBattery', battery), ('PaganiButtons', buttons)]:
+    for name, enabled in [('PaganiBattery', battery), ('PaganiButtons', buttons), ('PaganiMotionHub', motion and adsp)]:
         assert any(e['IOClass'] == name for e in entries) == enabled
         if enabled:
             service = entry(name)
@@ -273,7 +273,7 @@ def main():
         family_plist = ctx.tree / 'refer/IOStorageFamily/Info.plist' if ufs and flags.get('XNU_NATIVE_UFS_FAMILY_ARCHIVE') else None
         check_personalities(temp, objdir, nodes, ufs, flags.get('XNU_PAGANI_BATTERY') == '1',
                             flags.get('XNU_PAGANI_BUTTONS') == '1', flags.get('XNU_PAGANI_TOUCH') == '1',
-                            flags.get('XNU_PAGANI_MOTION') == '1', family_plist)
+                            flags.get('XNU_PAGANI_MOTION') == '1', flags.get('XNU_PAGANI_ADSP') == '1', family_plist)
         check_calendar(ctx.tree, nodes, args, device / 'sysinfo/live.dtb')
         check_timer(temp, objdir, env, nodes)
         check_registration(temp, ctx.tree, compiled)

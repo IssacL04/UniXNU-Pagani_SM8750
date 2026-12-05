@@ -21,7 +21,19 @@ enum { kIODirectionNone };
 #define OSDefineMetaClassAndStructors(T, B)
 #define OSDynamicCast(T, x) static_cast<T *>(x)
 struct IOHIDDevice;
+struct IOWorkLoop {
+    static IOWorkLoop *workLoop() { return new IOWorkLoop; }
+    void release() { delete this; }
+};
 struct IOService {
+    virtual bool start(IOService *) { return true; }
+    virtual void stop(IOService *) {}
+    virtual void free() {}
+    virtual IOWorkLoop *getWorkLoop() const { return nullptr; }
+    unsigned refs = 1;
+    void retain() { ++refs; }
+    void release() { assert(refs > 1); --refs; }
+
     std::vector<IOHIDDevice *> children;
     unsigned attachFailures = 0, startFailures = 0;
     unsigned attaches = 0, detaches = 0, terminations = 0;
@@ -308,9 +320,11 @@ static void checkSensor(unsigned kind, unsigned usage, unsigned firstAxis) {
 }
 
 #include "pagani-hid-ssc.inc"
+#include "pagani-hid-hub.inc"
 
 int main() {
     checkSession();
+    checkHub();
     assert(!PaganiMotionDevice::withSensor(PaganiSensorLight, demand));
     assert(!PaganiMotionDevice::withSensor(PaganiSensorAccel, nullptr));
     checkSensor(PaganiSensorAccel, kHIDUsage_Snsr_Motion_Accelerometer3D, kHIDUsage_Snsr_Data_Motion_AccelerationAxisX);

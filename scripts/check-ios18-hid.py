@@ -98,7 +98,8 @@ def compile_hid(work, hid, graphics, inputs, device, sensors):
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
              [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
-              sensors / 'PaganiMotionDevice.cpp', sensors / 'PaganiMotionSession.cpp', FIXTURES / 'pagani-hid-abi.cpp',
+              sensors / 'PaganiMotionDevice.cpp', sensors / 'PaganiMotionSession.cpp', sensors / 'PaganiMotionHub.cpp',
+              FIXTURES / 'pagani-hid-abi.cpp',
               *elements, *dispatch, *device_sources]),
             ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
                                                 *(sensors / (name + '.c') for name in MOTION_CORE), *parser_sources, debug])):
@@ -106,6 +107,8 @@ def compile_hid(work, hid, graphics, inputs, device, sensors):
         for source in sources:
             obj = work / (source.stem + '.o')
             cmd = compile_command(record, source, obj)
+            if source.name == 'PaganiMotionHub.cpp':
+                cmd.extend(['-I', TREE / 'drivers/PaganiAdsp'])
             if source.name == 'pagani-hid-abi.cpp':
                 cmd.extend(['-include', layout])
             if source in device_sources or source.name == 'pagani-hid-abi.cpp':
@@ -219,7 +222,7 @@ def archive_reports(work, objects, donor):
                          sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
 
 
-def check_reports(work, hid, device, inputs, sensors):
+def check_reports(work, hid, device, inputs, sensors, adsp):
     system = hid / 'IOHIDSystem'
     binary = work / 'hid-reports'
     # The archive build puts Darwin as/ld first on PATH even on Linux. Use the host toolchain throughout.
@@ -257,11 +260,15 @@ def check_reports(work, hid, device, inputs, sensors):
     includes = work / 'motion-host'
     (includes / 'IOKit/hid').mkdir(parents=True)
     (includes / 'IOKit/hid/IOHIDDevice.h').touch()
-    (includes / 'IOKit/IOBufferMemoryDescriptor.h').touch()
+    for header in ('IOKit/IOBufferMemoryDescriptor.h', 'IOKit/IOWorkLoop.h', 'kern/clock.h',
+                   'kern/thread.h', 'pexpert/pexpert.h'):
+        path = includes / header
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
     core_sources = [sensors / (name + '.c') for name in MOTION_CORE]
     subprocess.run(['/usr/bin/cc', '-std=c11', '-c', *core_sources], cwd=parser_objects, env=host_env, check=True)
     motion = work / 'motion-reports'
-    subprocess.run(['/usr/bin/c++', '-std=c++20', *flags, '-I', includes, '-I', work, '-I', sensors,
+    subprocess.run(['/usr/bin/c++', '-std=c++20', *flags, '-I', includes, '-I', work, '-I', sensors, '-I', adsp,
                     FIXTURES / 'pagani-hid-motion.cpp', *[parser_objects / (name + '.o') for name in MOTION_CORE],
                     *[parser_objects / (src.stem + '.o') for src in sources if src.parent.name == 'IOHIDDescriptorParser'],
                     '-o', motion], env=host_env, check=True)
@@ -440,11 +447,18 @@ def main():
                           and {'DeviceUsagePage': 32, 'DeviceUsage': 0x73} in p.get('DeviceUsagePairs', []))
         sensor_matches = [usage for usage in (0x73, 0x76, 0x83)
                           if {'DeviceUsagePage': 32, 'DeviceUsage': usage} in sensor_driver['DeviceUsagePairs']]
-        check_reports(work, hid, device, inputs, sensors)
+        check_reports(work, hid, device, inputs, sensors, TREE / 'drivers/PaganiAdsp')
         check_touch_transport(work, inputs, device)
         motion_archive = work / 'libPaganiMotion.a'
         motion_objects = [work / (name + '.o') for name in ('PaganiMotionDevice', 'PaganiMotionSession', *MOTION_CORE)]
         subprocess.run(['xcrun', 'ar', 'rcs', motion_archive, *motion_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
+        hub_archive = work / 'libPaganiMotionHub.a'
+        hub_obj = work / 'PaganiMotionHub.o'
+        subprocess.run(['xcrun', 'ar', 'rcs', hub_archive, hub_obj], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
+        imports = set(subprocess.check_output(['xcrun', 'nm', '-uj', hub_obj], text=True).splitlines())
+        expected = {'_pagani_adsp_qrtr_group_' + name for name in ('open', 'poll', 'send', 'close')}
+        if {name for name in imports if name.startswith('_pagani_adsp_')} != expected:
+            raise ValueError('motion hub lacks its native QRTR transport')
         touch_archive = work / 'libPaganiTouch.a'
         touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'PaganiGeniTouchController', 'S3910Geni', 'S3910', 'GeniSpi')]
         subprocess.run(['xcrun', 'ar', 'rcs', touch_archive, *touch_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
@@ -464,7 +478,8 @@ def main():
                                   ssc_indications=3, boundary_reports=30, ssc_session_lifecycle=True,
                                   authenticated_virtual_slots=len(motion),
                                   donor_sensor_personality=sensor_driver['IOPersonalityPublisher'],
-                                  donor_sensor_usage_matches=sensor_matches, qrtr_provider_integrated=False),
+                                  donor_sensor_usage_matches=sensor_matches, qrtr_provider_integrated=True,
+                                  hub_archive_sha256=hashlib.sha256(hub_archive.read_bytes()).hexdigest()),
                       touch_spi_model={'dma': True, 'touchcomm_versions': [1, 2]},
                       dma_lifecycle_cases=['clean', 'recovered', 'busy', 'reset', 'unmap'],
                       touch_contacts=10, touch_report_bytes=62, buttons_report_bytes=2,
@@ -477,6 +492,7 @@ def main():
         archive.replace(output / archive.name)
         touch_archive.replace(output / touch_archive.name)
         motion_archive.replace(output / motion_archive.name)
+        hub_archive.replace(output / hub_archive.name)
         report_archive.replace(output / report_archive.name)
         temp_report.replace(report)
     layouts = len(ELEMENT_SIZES) + len(report_support['device']['classes']) + 1  # includes the DriverKit completion action
