@@ -42,6 +42,13 @@ def main():
     slots = object_slots(obj, '__ZTV20IOBlockStorageDevice')
     signatures = [s for _, s in slots]
     ufs = build / 'NativeUfs.o'
+    imports = subprocess.check_output(['xcrun', 'nm', '-ju', ufs], text=True).splitlines()
+    base_imports = {s for s in imports if s.startswith(('__ZN20IOBlockStorageDevice',
+                                                        '__ZNK20IOBlockStorageDevice',
+                                                        '__ZTV20IOBlockStorageDevice'))}
+    definitions = set(subprocess.check_output(['xcrun', 'nm', '-jgU', obj], text=True).splitlines())
+    if not base_imports or base_imports - definitions:
+        raise ValueError(f'{BASE}: incomplete public definitions for driver imports: {sorted(base_imports - definitions)}')
     if len(slots) != 190 or any(s[0] != 1 for s in signatures):
         raise ValueError('expected 190 authenticated slots in the public storage class')
     if [s for _, s in object_slots(ufs, '__ZTV14NativeUfsBlock')][:len(slots)] != signatures:
@@ -55,6 +62,7 @@ def main():
     report.write_text(json.dumps(dict(source_revision=REVISION, kernelcache_sha256=digest, kernel_target=TRIPLE,
                                       driver_object_sha256=hashlib.sha256(ufs.read_bytes()).hexdigest(),
                                       base_object_sha256=hashlib.sha256(obj.read_bytes()).hexdigest(),
+                                      public_base_imports=sorted(base_imports),
                                       authenticated_virtual_slots=len(slots), donor_metaclass=BASE,
                                       hardware_tested=False), indent=2) + '\n')
     print(f'PASS: {len(slots)} authenticated NativeUfsBlock slots match public {BASE} and its 22H384 donor class')
