@@ -184,7 +184,7 @@ early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff009083
 
 [os_overrides."ios-18.7.11-22H384".payload]
 title = "OnePlus 13T iOS 18.7.11"
-kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
+kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "native-ufs-root=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
 trust_cache_sha256 = ["aa144dad088e904076f28a8727f25dcf5151768dc7ddd9a4de3c8782c3a22e2f", "c56582b7c5b5cbfbe83ce467a1bbd59acaffb1871e367b1076e2ee1815479485"]
 
 [os_overrides."ios-18.7.11-22H384".payload.adt]

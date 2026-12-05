@@ -27,6 +27,33 @@ def preprocess(objdir, name, flags, env):
                                    stderr=subprocess.DEVNULL)
 
 
+def check_personalities(temp, objdir, nodes, ufs):
+    obj = objdir.parents[1] / 'iokit/DEVELOPMENT/KernelConfigTables.cpo'
+    section = temp / 'personalities'
+    subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__cstring={section}', obj, temp / 'table.o'],
+                   check=True)
+    table, = (s.decode() for s in section.read_bytes().split(b'\0') if b'IOPanicPlatform' in s)
+    entries = [dict(re.findall(r"'(\w+)'\s*=\s*'?([^';]+)'?;", body))
+               for body in re.findall(r'\{([^{}]+)\}', table)]
+    def entry(name):
+        found, = (e for e in entries if e['IOClass'] == name)
+        return found
+
+    root = nodes['/device-tree']['compatible'].rstrip(b'\0').split(b'\0')
+    platform = entry('ArmDTPlatform')
+    assert platform['IOProviderClass'] == 'IOPlatformExpertDevice' and platform['IONameMatch'].encode() in root
+    cpu = entry('ArmCpu')
+    assert cpu['IOProviderClass'] == 'IOPlatformDevice'
+    targets = [key for key, props in nodes.items() if props.get('device_type') == cpu['IONameMatch'].encode() + b'\0']
+    assert sorted(targets) == [f'/device-tree/cpus/cpu{i}' for i in range(8)]
+    assert any(e['IOClass'] == 'NativeUfs' for e in entries) == ufs
+    if ufs:
+        storage = entry('NativeUfs')
+        assert storage['IOProviderClass'] == 'IOPlatformExpertDevice' and storage['IONameMatch'].encode() in root
+        assert storage['IOMatchCategory'] == 'NativeUfsRoot'
+    print('PASS: compiled IOKit table matches the board and eight CPU nodes; UFS root', 'enabled' if ufs else 'off')
+
+
 def check_timer(temp, objdir, env, nodes):
     pexpert = objdir.parents[1] / 'pexpert/DEVELOPMENT'
     asm = subprocess.check_output(['llvm-objdump', '-d', '--disassemble-symbols=_pe_identify_machine',
@@ -93,6 +120,8 @@ def main():
         subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', ctx.soc.path / 'dts',
                         '-o', dtb, device / 'dts/oneplus13t.dts'], check=True)
         nodes = decode(devicetree.generate(dtb, ctx.board, unique_chip_id='123456789abcdef', data=True, trust=True))
+        check_personalities(temp, objdir, nodes, kernel.xnu_env(ctx).get('XNU_NATIVE_UFS',
+                            os.environ.get('XNU_NATIVE_UFS', '0')) == '1')
         check_timer(temp, objdir, env, nodes)
         ids = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['reg'])[0] for i in range(8)]
         assert ids == [0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x10000, 0x10100]

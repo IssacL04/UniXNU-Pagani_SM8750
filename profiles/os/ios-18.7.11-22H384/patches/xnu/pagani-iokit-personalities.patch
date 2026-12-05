@@ -1,0 +1,34 @@
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,31 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(XNU_ARM_DT_PLATFORM) && XNU_ARM_DT_PLATFORM
++    "   {"
++    "     'IOClass'         = ArmDTPlatform;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'oneplus,pkx110';"
++    "     'IOProbeScore'    = 5000:32;"
++    "   },"
++#endif
++#if defined(XNU_ARMCPU) && XNU_ARMCPU
++    "   {"
++    "     'IOClass'         = ArmCpu;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = cpu;"
++    "     'IOProbeScore'    = 2000:32;"
++    "   },"
++#endif
++#if defined(XNU_NATIVE_UFS) && XNU_NATIVE_UFS
++    "   {"
++    "     'IOClass'         = NativeUfs;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'oneplus,pkx110';"
++    "     'IOMatchCategory' = NativeUfsRoot;"
++    "     'IOProbeScore'    = 500:32;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
