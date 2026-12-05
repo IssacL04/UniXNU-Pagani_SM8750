@@ -1,0 +1,27 @@
+[os]
+name = "ios-18.7.11-22H384"
+arch = "arm64e"
+darwin = "24.6.0"
+ios_version = "18.0"
+xnu_version = "11417.140.69"
+xnu_revision = "43a90889846e00bfb5cf1d255cdc0a701a1e05a4"
+driverkit_tag = "xnu-11417.140.69"
+
+[ipsw]
+url = "https://updates.cdn-apple.com/2026WinterFCS/226d78bb-5511-4c5e-acb2-afd14875b940/iPhone11,8_18.7.11_22H384_Restore.ipsw"
+product = "iPhone11,8"
+version = "18.7.11"
+build = "22H384"
+device_class = "n841ap"
+chip_id = 0x8020
+board_id = 0x0c
+fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+[ipsw.sha256]
+"kernelcache.release.iphone11b" = "0aaecb5791ffcc20f62358ae05829ed03ff8157bd956d1f9140de2bfe694bb19"
+"DeviceTree.n841ap.im4p" = "f9aef993e1896526ee5f21b8986c8331930068249fd0168efc49961bc702400c"
+"094-31934-044.dmg.aea.trustcache" = "aa144dad088e904076f28a8727f25dcf5151768dc7ddd9a4de3c8782c3a22e2f"
+"094-32062-044.dmg.aea.trustcache" = "c56582b7c5b5cbfbe83ce467a1bbd59acaffb1871e367b1076e2ee1815479485"
+
+[root]
+os_volume_uuid = "D38FFE6A-C933-4C2C-BDE0-CCCDC3889156"

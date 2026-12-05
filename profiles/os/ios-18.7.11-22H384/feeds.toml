@@ -1,0 +1,36 @@
+[[source]]
+name = "libplatform"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libplatform.git"
+ref = "libplatform-349.140.6"
+commit = "8b02fc711d41a40477bfe857dd39755f250d1d7e"
+
+[[source]]
+name = "libdispatch"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libdispatch.git"
+ref = "libdispatch-1521.140.2"
+commit = "934ff27e48ab7a6ee799442c5f19ebbb990567e8"
+
+[[source]]
+name = "AvailabilityVersions"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/AvailabilityVersions.git"
+ref = "AvailabilityVersions-143.7"
+commit = "2f2dc3dd7fadd28f600d7ef517737ea99be4b94f"
+
+# Annotated tag IOStorageFamily-323 is de8da905f97cd719b666b6af44f17c0f31fd011e.
+# git rev-parse HEAD on a checkout of that tag is the peeled commit below.
+[[source]]
+name = "IOStorageFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOStorageFamily.git"
+ref = "IOStorageFamily-323"
+commit = "1b96f8f04b9dff4dc0277ac43625bf694e62c5aa"
+
+[[source]]
+name = "IOHIDFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOHIDFamily.git"
+ref = "IOHIDFamily-2238.120.5"
+commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"

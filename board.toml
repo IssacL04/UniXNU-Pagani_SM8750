@@ -11,7 +11,7 @@ kit = "oneplus13t"
 [ipsw]
 fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
-[ipsw.sha256]
+[os_overrides."ipados-17.7.11-21H461".ipsw.sha256]
 "applelogo@2732~ipad.im4p" = "de55e7b7a4eff459118f8a4ec9af79b017cfdbfec4c5b079346e414c68ff1fba"
 
 [components]
@@ -145,3 +145,40 @@ button-names = ["hold", "voldown", "volup"]
 
 [adt.buttons.u32]
 home-button-type = 2
+
+[package.defconfig]
+"ios-18.7.11-22H384" = "oneplus13t_ios18_defconfig"
+
+[os_overrides."ios-18.7.11-22H384"]
+remove = ["payload.skip_setup_tool", "payload.skip_setup_args"]
+
+[os_overrides."ios-18.7.11-22H384".ipsw]
+fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+[os_overrides."ios-18.7.11-22H384".components]
+include = ["PaganiArmCpu", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
+
+[os_overrides."ios-18.7.11-22H384".kernel]
+defconfig = "oneplus13t_ios18_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8750.config"]
+patch_series = ["os:patches/xnu/series"]
+archives = ["component:PaganiArmCpu"]
+
+[os_overrides."ios-18.7.11-22H384".kernel.prelink]
+tool = "kits/XnuPrelink/emit_prelink.py"
+kernelcache_sha256 = "557ccde6e0a233594a7328df5177a77c2976e23e4c5dbb6132829bc0ed50fb70"
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff009083bcc"
+
+[os_overrides."ios-18.7.11-22H384".payload]
+title = "OnePlus 13T iOS 18.7.11"
+kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
+trust_cache_sha256 = ["aa144dad088e904076f28a8727f25dcf5151768dc7ddd9a4de3c8782c3a22e2f", "c56582b7c5b5cbfbe83ce467a1bbd59acaffb1871e367b1076e2ee1815479485"]
+
+[os_overrides."ios-18.7.11-22H384".payload.adt]
+ipad_identity = false
+chip_id = "0x8020"
+root_match_volume_uuid = "D38FFE6A-C933-4C2C-BDE0-CCCDC3889156"
+
+[os_overrides."ios-18.7.11-22H384".userdata]
+base_mib = 10240
+limit_mib = 26624
