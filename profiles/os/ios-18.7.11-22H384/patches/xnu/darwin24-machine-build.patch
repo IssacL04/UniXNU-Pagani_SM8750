@@ -1,3 +1,20 @@
+diff --git a/EXTERNAL_HEADERS/CodeSignature/Entitlements.h b/EXTERNAL_HEADERS/CodeSignature/Entitlements.h
+new file mode 100644
+--- /dev/null
++++ b/EXTERNAL_HEADERS/CodeSignature/Entitlements.h
+@@ -0,0 +1,12 @@
++/* Public entitlement names used by the Darwin 24 BSD code. */
++#ifndef _CODESIGNATURE_ENTITLEMENTS_H_
++#define _CODESIGNATURE_ENTITLEMENTS_H_
++
++#include <CoreEntitlements/CoreEntitlements.h>
++
++#define kCSWebBrowserHostEntitlement "com.apple.developer.web-browser-engine.host"
++#define kCSWebBrowserGPUEntitlement "com.apple.developer.web-browser-engine.rendering"
++#define kCSWebBrowserNetworkEntitlement "com.apple.developer.web-browser-engine.networking"
++#define kCSWebBrowserWebContentEntitlement "com.apple.developer.web-browser-engine.webcontent"
++
++#endif
 diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
 index 1b3361e..554272c 100644
 --- a/bsd/conf/Makefile.template
@@ -171,6 +188,93 @@ index 0000000..fa3d43f
 +options   CONFIG_UBSAN_MINIMAL		# <ubsan_minimal>
 +options   CONFIG_KERNEL_TBI		# <kernel_tbi>
 +options   CONFIG_KERNEL_TAGGING		# <kernel_tagging>
+diff --git a/config/MASTER.arm64 b/config/MASTER.arm64
+--- a/config/MASTER.arm64
++++ b/config/MASTER.arm64
+@@ -16,7 +16,7 @@
+ #  Standard Apple OS Configurations:
+ #  -------- ----- -- ---------------
+ #
+-#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 apple_amcc config_pmap_ppl xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+diff --git a/config/MASTER.arm64.BridgeOS b/config/MASTER.arm64.BridgeOS
+--- a/config/MASTER.arm64.BridgeOS
++++ b/config/MASTER.arm64.BridgeOS
+@@ -16,7 +16,7 @@
+ #  Standard Apple OS Configurations:
+ #  -------- ----- -- ---------------
+ #
+-#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 apple_amcc config_pmap_ppl xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug ]
+diff --git a/config/MASTER.arm64.MacOSX b/config/MASTER.arm64.MacOSX
+--- a/config/MASTER.arm64.MacOSX
++++ b/config/MASTER.arm64.MacOSX
+@@ -19,7 +19,7 @@
+ #else
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+ #endif
+-#  KERNEL_BASE =    [ arm64 medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 apple_amcc medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+diff --git a/config/MASTER.arm64.WatchOS b/config/MASTER.arm64.WatchOS
+--- a/config/MASTER.arm64.WatchOS
++++ b/config/MASTER.arm64.WatchOS
+@@ -17,7 +17,7 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+-#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 apple_amcc config_pmap_ppl xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+diff --git a/config/MASTER.arm64.iPhoneOS b/config/MASTER.arm64.iPhoneOS
+--- a/config/MASTER.arm64.iPhoneOS
++++ b/config/MASTER.arm64.iPhoneOS
+@@ -17,7 +17,7 @@
+ #  -------- ----- -- ---------------
+ #
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl ]
+-#  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 apple_amcc xsmall msgb_small config_embedded config_enforce_signed_code config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -20,7 +20,7 @@
+ osfmk/arm64/sptm/pmap/pmap_misc.c	optional nos_arm_asm config_sptm
+ osfmk/arm64/sptm/pmap/pmap_ppl_interface.c	optional nos_arm_asm config_sptm
+ osfmk/arm64/sptm/start_sptm.s		optional nos_arm_asm config_sptm
+-osfmk/arm64/amcc_rorgn_sptm.c		optional nos_arm_asm config_sptm
++osfmk/arm64/amcc_rorgn_sptm.c		optional nos_arm_asm config_sptm config_apple_amcc
+ osfmk/arm64/sptm/arm_init_sptm.c	optional config_sptm
+ 
+ osfmk/arm64/bsd_arm64.c		optional mach_bsd
+@@ -33,10 +33,10 @@
+ osfmk/arm64/WKdmData.s		standard
+ osfmk/arm64/lz4_decode_arm64.s  standard
+ osfmk/arm64/lz4_encode_arm64.s  standard
+-osfmk/arm64/amcc_rorgn_ppl.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_ppl_amcc.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_ppl_ctrr3.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_common.c optional nos_arm_asm
++osfmk/arm64/amcc_rorgn_ppl.c optional nos_arm_asm config_pmap_ppl config_apple_amcc
++osfmk/arm64/amcc_rorgn_ppl_amcc.c optional nos_arm_asm config_pmap_ppl config_apple_amcc
++osfmk/arm64/amcc_rorgn_ppl_ctrr3.c optional nos_arm_asm config_pmap_ppl config_apple_amcc
++osfmk/arm64/amcc_rorgn_common.c optional nos_arm_asm config_apple_amcc
+ osfmk/arm64/bcopy.s standard
+ osfmk/arm64/bzero.s standard
+ osfmk/arm/caches.c		standard
 diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
 index 2b3b974..c300580 100644
 --- a/iokit/conf/Makefile.template
@@ -227,7 +331,7 @@ index 8830671..78aa606 100644
  COMPONENT	= $(if $(word 2,$(subst /, ,$(RELATIVE_SOURCE_PATH))),$(word 2,$(subst /, ,$(RELATIVE_SOURCE_PATH))),$(firstword $(subst /, ,$(RELATIVE_SOURCE_PATH))))
  COMPONENT_IMPORT_LIST = $(filter-out $(COMPONENT),$(COMPONENT_LIST))
  
-+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
++MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -march=armv8.3-a+dit
  MACHINE_FLAGS_ARM64_T8101 = -DARM64_BOARD_CONFIG_T8101			-mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T8103 = -DARM64_BOARD_CONFIG_T8103                  -mcpu=apple-a14
  MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000			-mcpu=apple-a14
@@ -305,6 +409,119 @@ index 3939409..016113f 100644
  $(TARGET)/$(KERNEL_FILE_NAME).unstripped.noctf: $(addprefix $(TARGET)/,$(foreach component,$(COMPONENT_LIST),$(component)/$(CURRENT_KERNEL_CONFIG)/$(component).filelist)) lastkerneldataconst.o lastkernelconstructor.o nonlto.o version.o $(LDFILES_KERNEL_ONLY) .LDFLAGS $(filter %/MakeInc.kernel,$(MAKEFILE_LIST))
  ifeq ($(PRE_LTO),1)
  	@$(LOG_LTO) "$(@F)"
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -84,8 +84,10 @@
+ 
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/boot.h>
++#if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ #include <arm64/ppl/sart.h>
+ #include <arm64/ppl/uat.h>
++#endif
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ #include <arm64/amcc_rorgn.h>
+@@ -124,6 +126,7 @@
+ 
+ extern u_int32_t random(void); /* from <libkern/libkern.h> */
+ 
++static void pmap_phys_write_disable(vm_address_t va);
+ static bool alloc_asid(pmap_t pmap);
+ static void free_asid(pmap_t pmap);
+ static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
+@@ -2312,6 +2315,7 @@
+ 	 */
+ 	pmap_data_bootstrap();
+ 
++#if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	/**
+ 	 * Bootstrap any necessary UAT data structures and values needed from the device tree.
+ 	 */
+@@ -2322,6 +2326,7 @@
+ 	 * Bootstrap any necessary SART data structures and values needed from the device tree.
+ 	 */
+ 	sart_bootstrap();
++#endif
+ 
+ 	/**
+ 	 * Don't make any assumptions about the alignment of avail_start before this
+@@ -4915,13 +4920,13 @@
+ 		if (pvh_ptep_is_iommu(pte_p)) {
+ #if XNU_MONITOR
+ 			if (__improbable(pvh_flags & PVH_FLAG_LOCKDOWN_MASK)) {
+-				panic("pmap_page_protect: ppnum 0x%x locked down, cannot be owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				panic("pmap_page_protect: ppnum 0x%x locked down, has an IOMMU mapping at PTE %p, pve_p=%p",
++				    ppnum, (void *)pte_p, pve_p);
+ 			}
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+-				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				panic("pmap_page_protect: attempt to compress ppnum 0x%x with an IOMMU mapping at PTE %p, pve_p=%p",
++				    ppnum, (void *)pte_p, pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -12186,6 +12191,7 @@
+ #endif /* !XNU_MONITOR */
+ 
+ 
++#if PMAP_CS_PPL_MONITOR || PMAP_CS_INCLUDE_CODE_SIGNING
+ MARK_AS_PMAP_TEXT static inline void
+ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ {
+@@ -12205,6 +12211,7 @@
+ 	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
+ #endif
+ }
++#endif
+ 
+ /**
+  * Perform basic validation checks on the destination only and
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index d4e10cd..75d7023 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -227,6 +227,10 @@
+ /* D-Cache, 128KB for AppleH16 PCore, 8-way. 64KB for ECore, 8-way. */
+ #define MMU_CLINE   6                      /* cache line size is 1<<MMU_CLINE (64) */
+ 
++#elif defined (BCM2837)
++#define MMU_I_CLINE 6
++#define MMU_CLINE 6
++
+ #elif defined (VMAPPLE)
+ 
+ /* I-Cache. */
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -33,7 +33,9 @@
+ #include <pexpert/arm64/board_config.h>
+ #include <mach_assert.h>
+ #include <machine/asm.h>
++#if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ #include <arm64/tunables/tunables.s>
++#endif
+ #include <arm64/exception_asm.h>
+ 
+ #if __ARM_KERNEL_PROTECT__
+@@ -779,10 +781,12 @@
+ 	// Initialization common to all non-virtual Apple targets
+ #endif  // APPLE_ARM64_ARCH_FAMILY
+ 
++#if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	// Read MIDR before start of per-SoC tunables
+ 	mrs x12, MIDR_EL1
+ 
+ 	APPLY_TUNABLES x12, x13, x14
++#endif
+ 
+ #if HAS_CLUSTER && !NO_CPU_OVRD
+ 	// Unmask external IRQs if we're restarting from non-retention WFI
 diff --git a/osfmk/conf/Makefile.template b/osfmk/conf/Makefile.template
 index 0066474..d676224 100644
 --- a/osfmk/conf/Makefile.template
@@ -465,3 +682,43 @@ index 67b6106..308d638 100644
  $(SOBJS): .SFLAGS
  .SFLAGS: ALWAYS
  	$(_v)$(REPLACECONTENTS) $@ $(S_KCC) $(SFLAGS) $(INCFLAGS)
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -304,6 +304,11 @@
+  */
+ 	.text
+ 	.align 2
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/* Oryon uses the architected DC CVAC loop, including both DSBs. */
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++#endif
+ LEXT(CleanPoC_DcacheRegion_internal)
+ 	dsb		sy
+ 	CLEANPOC_DCACHEREGION
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -783,7 +783,8 @@
+ 	return !!(*((volatile ast_t*)ast_pending()) & AST_URGENT);
+ }
+ 
+-#if SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT)
++/* The scheduler hygiene wrapper is private. Use the AST check on Oryon. */
++#if SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT) && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ bool pmap_pending_preemption(void); // more complicated, so externally defined
+ #else /* SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT) */
+ #define pmap_pending_preemption _pmap_pending_preemption_real
+diff --git a/osfmk/arm64/platform_tests_asm.s b/osfmk/arm64/platform_tests_asm.s
+--- a/osfmk/arm64/platform_tests_asm.s
++++ b/osfmk/arm64/platform_tests_asm.s
+@@ -33,6 +33,8 @@
+ /**
+  * Raise a sync exception while LR is being used as a GPR.
+  */
++	.text
++	.p2align 2
+ 	.globl EXT(arm64_brk_lr_fault)
+ 	.globl EXT(arm64_brk_lr_gpr)
+ LEXT(arm64_brk_lr_gpr)

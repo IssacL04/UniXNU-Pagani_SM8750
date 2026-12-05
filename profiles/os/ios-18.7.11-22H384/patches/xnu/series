@@ -1,1 +1,3 @@
 darwin24-machine-build.patch
+source-pthread-bootstrap.patch
+device:patches/xnu/phone-app-exec-count.patch

@@ -15,9 +15,10 @@ build = "22H384"
 device_class = "n841ap"
 chip_id = 0x8020
 board_id = 0x0c
-fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [ipsw.sha256]
+"applelogo@1792~iphone.im4p" = "4b750cda16adcb158986739b1022e228e77824e6912bee29e8975f2aeab71091"
 "kernelcache.release.iphone11b" = "0aaecb5791ffcc20f62358ae05829ed03ff8157bd956d1f9140de2bfe694bb19"
 "DeviceTree.n841ap.im4p" = "f9aef993e1896526ee5f21b8986c8331930068249fd0168efc49961bc702400c"
 "094-31934-044.dmg.aea.trustcache" = "aa144dad088e904076f28a8727f25dcf5151768dc7ddd9a4de3c8782c3a22e2f"

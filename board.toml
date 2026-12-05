@@ -9,6 +9,7 @@ description = "OnePlus 13T PKX110: Stage 7 early userspace and CPU display"
 kit = "oneplus13t"
 
 [ipsw]
+boot_logo = "applelogo@2732~ipad.im4p"
 fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [os_overrides."ipados-17.7.11-21H461".ipsw.sha256]
@@ -156,7 +157,8 @@ home-button-type = 2
 remove = ["payload.skip_setup_tool", "payload.skip_setup_args"]
 
 [os_overrides."ios-18.7.11-22H384".ipsw]
-fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+boot_logo = "applelogo@1792~iphone.im4p"
+fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [os_overrides."ios-18.7.11-22H384".components]
 include = ["PaganiArmCpu", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
@@ -165,7 +167,7 @@ include = ["PaganiArmCpu", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Pla
 defconfig = "oneplus13t_ios18_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8750.config"]
 patch_series = ["os:patches/xnu/series"]
-archives = ["component:PaganiArmCpu"]
+archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "build-libpthread-kernel.py", "component:PaganiArmCpu"]
 
 [os_overrides."ios-18.7.11-22H384".kernel.prelink]
 tool = "kits/XnuPrelink/emit_prelink.py"
