@@ -1,0 +1,83 @@
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -2608,6 +2608,8 @@
+ #define ID_AA64MMFR1_EL1_HCX_MASK       (0xfull << ID_AA64MMFR1_EL1_HCX_OFFSET)
+ #define ID_AA64MMFR1_EL1_HCX_EN         (1ull << ID_AA64MMFR1_EL1_HCX_OFFSET)
+
++#define ID_AA64MMFR1_EL1_PAN_OFFSET      20
++
+ /*
+  * ID_AA64SMFR0_EL1 - SME Feature ID Register 0
+  *
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -85,6 +85,10 @@
+ /* Written by the boot CPU before the MMU is enabled, checked on every warm reset. */
+ SECURITY_READ_ONLY_LATE(uint64_t)       arm64_native_pac_cpu_features = 0;
+ #endif
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __ARM_PAN_AVAILABLE__
++/* Boot CPU selection read by secondary and resume entries before enabling the MMU. */
++SECURITY_READ_ONLY_LATE(uint32_t)       arm64_native_pan_level = 0;
++#endif
+ SECURITY_READ_ONLY_LATE(vm_address_t)   commpage_rw_text_addr = 0;
+
+ extern user64_addr_t commpage_text64_location;
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -815,10 +815,55 @@
+
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __ARM_PAN_AVAILABLE__
++	// The board enables PAN for copyio. A CPU may start with unknown
++	// PSTATE.PAN, and the firmware can expose a subset of its features.
++	mrs		x1, ID_AA64MMFR1_EL1
++	ubfx	x1, x1, #ID_AA64MMFR1_EL1_PAN_OFFSET, #4
++	cbz		x1, Lnative_vm_control_invalid
++	cmp		x1, #3
++	b.hi	Lnative_vm_control_invalid
++	adrp	x2, EXT(arm64_native_pan_level)@page
++	add		x2, x2, EXT(arm64_native_pan_level)@pageoff
++	cbnz	x21, Lnative_pan_warm
++	str		w1, [x2]
++	dc		cvac, x2
++	dsb		sy
++	b		Lnative_pan_selected
++Lnative_pan_warm:
++	ldr		w2, [x2]
++	cbz		w2, Lnative_vm_control_invalid
++	cmp		w1, w2
++	b.lo	Lnative_vm_control_invalid
++	mov		w1, w2
++Lnative_pan_selected:
++	// Only FEAT_PAN3 supports EL0 execute-only page protection.
++	cmp		w1, #3
++	b.ne	Lnative_pan_enable
++	orr		x0, x0, #SCTLR_EPAN_ENABLED
++Lnative_pan_enable:
++	msr		PAN, #1
++#endif
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+
+-#if !VMAPPLE
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __ARM_PAN_AVAILABLE__
++	// Read what EL1 actually sees. Reserved and implementation-defined
++	// bits can differ from the value written. Check the controls we use.
++	mrs		x1, SCTLR_EL1
++	eor		x1, x1, x0
++	MOV64	x2, (SCTLR_M_ENABLED | SCTLR_C_ENABLED | SCTLR_I_ENABLED | \
++	             SCTLR_SA_ENABLED | SCTLR_SA0_ENABLED | SCTLR_EE_BIG_ENDIAN | SCTLR_E0E_BIG_ENDIAN | \
++	             SCTLR_PAN_UNCHANGED | SCTLR_EPAN_ENABLED | SCTLR_PAC_KEYS_DEFAULT)
++	tst		x1, x2
++	b.ne	Lnative_vm_control_invalid
++	mrs		x1, PAN
++	tbz		x1, #PSR64_PAN_SHIFT, Lnative_vm_control_invalid
++	b		Lnative_vm_control_ready
++Lnative_vm_control_invalid:
++	b		Lnative_vm_control_invalid
++Lnative_vm_control_ready:
++#elif !VMAPPLE
+ 	MOV64	x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+ 	bne		.
