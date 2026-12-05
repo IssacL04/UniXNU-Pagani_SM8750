@@ -4,6 +4,7 @@
 #include "ReportTransport.h"
 
 static_assert(kIOHIDReportTypeInput == 0, "shared input report type");
+static_assert(sizeof(IOHIDDevice) == PAGANI_DONOR_HID_BYTES, "22H384 IOHIDDevice instance layout");
 
 class PaganiHidAbiProbe : public IOHIDDevice {
 public:

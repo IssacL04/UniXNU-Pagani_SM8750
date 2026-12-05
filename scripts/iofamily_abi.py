@@ -48,7 +48,7 @@ def object_slots(path, table):
     return slots
 
 
-def match_donor(data, signatures, getter_index, family, base):
+def match_donor(data, signatures, getter_index, family, base, *, instance_bytes=None):
     """Qualify the matching vtable by the metaclass that registers the exact public class name."""
     donor = Image(data)
     member = Image(data, donor.entries[family][1])
@@ -56,10 +56,27 @@ def match_donor(data, signatures, getter_index, family, base):
     text = next(s for s in member.segments if s['name'] == '__TEXT_EXEC')
     starts = member.function_starts()
     class_references = set()
+    registrations = set()
     for start, end in zip(starts, starts[1:] + [text['va'] + text['filesize']]):
-        refs = scan(donor.read(start, end - start), start)[1]
-        if any(member.cstring(target) == base for _, target, _ in refs):
+        code = donor.read(start, end - start)
+        calls, refs, _ = scan(code, start)
+        named = [at for at, target, kind in refs if kind == 'add' and member.cstring(target) == base]
+        if named:
             class_references.update(target for _, target, _ in refs)
+        if instance_bytes is not None:
+            for at in named:
+                # OSMetaClass(this, name, super, sizeof(class)): the 22H384 constructors
+                # load the name into x1, the superclass into x2 and the byte count into w3.
+                if at + 20 > end:
+                    continue
+                name, page, load, size = struct.unpack_from('<4I', code, at - start)
+                if (name & 0xffc003ff, page & 0x9f00001f, load & 0xffc003ff, size & 0xffe0001f) != (
+                        0x91000021, 0x90000002, 0xf9400042, 0x52800003):
+                    continue
+                registrations.update((target, (size >> 5) & 0xffff)
+                                     for site, target, link in calls if link and site == at + 16)
+    if instance_bytes is not None and (len(registrations) != 1 or {size for _, size in registrations} != {instance_bytes}):
+        raise ValueError(f'{base}: registered instance size differs from public {instance_bytes}-byte layout')
     fixups = donor.fixups()
     matches = 0
     for start, fixup in fixups.items():

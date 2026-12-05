@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+import tempfile
 
 from kernel_target import TRIPLE
 from iofamily_abi import object_slots, match_donor
@@ -16,6 +17,7 @@ TREE = Path(__file__).resolve().parents[1]
 
 FAMILY = 'com.apple.iokit.IOStorageFamily'
 BASE = 'IOBlockStorageDevice'
+BASE_BYTES = 144
 REVISION = '1b96f8f04b9dff4dc0277ac43625bf694e62c5aa'
 
 
@@ -59,7 +61,10 @@ def main():
     compile_command = runpy.run_path(str(TREE / 'scripts/build-arm-platform.py'))['compile_command']
     obj = build / (BASE + '.o')
     cmd = compile_command(record, source / (BASE + '.cpp'), obj)
-    subprocess.run([*cmd, '-I', headers / 'include'], cwd=record['directory'], check=True)
+    with tempfile.TemporaryDirectory(dir=build) as folder:
+        layout = Path(folder) / 'storage-layout.h'
+        layout.write_text(f'#include <IOKit/storage/{BASE}.h>\nstatic_assert(sizeof({BASE}) == {BASE_BYTES});\n')
+        subprocess.run([*cmd, '-I', headers / 'include', '-include', layout], cwd=record['directory'], check=True)
     slots = object_slots(obj, '__ZTV20IOBlockStorageDevice')
     signatures = [s for _, s in slots]
     ufs = build / 'NativeUfs.o'
@@ -79,12 +84,12 @@ def main():
     digest = hashlib.sha256(donor).hexdigest()
     if digest != '557ccde6e0a233594a7328df5177a77c2976e23e4c5dbb6132829bc0ed50fb70':
         parser.error('expected the decompressed n841ap 22H384 kernelcache')
-    match_donor(donor, signatures, getter, FAMILY, BASE)
+    match_donor(donor, signatures, getter, FAMILY, BASE, instance_bytes=BASE_BYTES)
     media_drivers = raw_media_personalities(donor)
     report.write_text(json.dumps(dict(source_revision=REVISION, kernelcache_sha256=digest, kernel_target=TRIPLE,
                                       driver_object_sha256=hashlib.sha256(ufs.read_bytes()).hexdigest(),
                                       base_object_sha256=hashlib.sha256(obj.read_bytes()).hexdigest(),
-                                      public_base_imports=sorted(base_imports),
+                                      public_base_imports=sorted(base_imports), base_instance_bytes=BASE_BYTES,
                                       whole_media_driver_classes=media_drivers,
                                       authenticated_virtual_slots=len(slots), donor_metaclass=BASE,
                                       hardware_tested=False), indent=2) + '\n')

@@ -161,7 +161,7 @@ boot_logo = "applelogo@1792~iphone.im4p"
 fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [os_overrides."ios-18.7.11-22H384".components]
-include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiBattery", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
+include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiBattery", "PaganiInput", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
 
 [os_overrides."ios-18.7.11-22H384".kernel]
 defconfig = "oneplus13t_ios18_defconfig"
@@ -175,7 +175,7 @@ archives = [
   "component:PaganiBattery",
   "component:NativeUfs",
   "check-ios18-storage-abi.py --kernelcache {kernelcache}",
-  "check-ios18-hid.py --kernelcache {kernelcache}",
+  "component:PaganiInput",
   "build-ios18-ufs-policies.py --when-enabled",
 ]
 
