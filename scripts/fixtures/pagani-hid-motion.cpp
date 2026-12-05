@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 using AbsoluteTime = uint64_t;
@@ -19,7 +20,13 @@ enum { kIODirectionNone };
 #define OSDeclareDefaultStructors(T)
 #define OSDefineMetaClassAndStructors(T, B)
 #define OSDynamicCast(T, x) static_cast<T *>(x)
-struct IOService {};
+struct IOHIDDevice;
+struct IOService {
+    std::vector<IOHIDDevice *> children;
+    unsigned attachFailures = 0, startFailures = 0;
+    unsigned attaches = 0, detaches = 0, terminations = 0;
+};
+enum {kIOServiceRequired = 1};
 struct OSString { static OSString *withCString(const char *) { return nullptr; } };
 struct IOMemoryDescriptor {
     std::vector<uint8_t> bytes;
@@ -51,13 +58,46 @@ struct IOHIDDevice {
     virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;
     virtual IOReturn getReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) = 0;
     virtual IOReturn setReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) = 0;
+    unsigned refs = 1;
+    bool attach(IOService *parent) {
+        if (parent->attachFailures) { --parent->attachFailures; return false; }
+        provider = parent;
+        ++parent->attaches;
+        parent->children.push_back(this);
+        return true;
+    }
+    bool start(IOService *parent) {
+        assert(handleStart(parent));
+        if (parent->startFailures) { --parent->startFailures; handleStop(parent); return false; }
+        return true;
+    }
+    void detach(IOService *parent) {
+        assert(provider == parent);
+        provider = nullptr;
+        ++parent->detaches;
+        auto &children = parent->children;
+        children.erase(std::find(children.begin(), children.end(), this));
+    }
+    bool terminate(unsigned flags) {
+        assert(flags == kIOServiceRequired && !inactive);
+        inactive = true;
+        ++provider->terminations;
+        ++refs; // model an outstanding client delaying stop/detach
+        return true;
+    }
+    void finishTermination() {
+        assert(inactive);
+        handleStop(provider);
+        detach(provider);
+        release();
+    }
     bool init() { return true; }
     virtual bool handleStart(IOService *) { return true; }
     virtual void handleStop(IOService *) {}
     bool setProperty(const char *, bool) { return true; }
     IOService *getProvider() { return provider; }
     bool isInactive() { return inactive; }
-    void release() { delete this; }
+    void release() { if (!--refs) delete this; }
     IOReturn handleReportWithTime(AbsoluteTime t, IOMemoryDescriptor *data, IOHIDReportType type, IOOptionBits options) {
         assert(type == kIOHIDReportTypeInput && !options);
         ++reports;
@@ -67,6 +107,7 @@ struct IOHIDDevice {
     }
 };
 #include "PaganiMotionDevice.cpp"
+#include "PaganiMotionSession.cpp"
 
 using SInt64 = int64_t;
 using IOFixed = int32_t;
@@ -134,17 +175,19 @@ static void demand(IOService *source, unsigned kind) {
     lastKind = kind;
 }
 
+// Service 400 report indication, SUID 0x5678:0x1234, event 1025 at one
+// QTimer second, three float values (9.80665, 1, -0.5) and accuracy 3.
+static const uint8_t samplePacket[] = {
+    0x04, 0x00, 0x00, 0x21, 0x00, 0x3c, 0x00, 0x02, 0x39, 0x00, 0x37, 0x00,
+    0x0a, 0x12, 0x09, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
+    0x78, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x21, 0x0d, 0x01,
+    0x04, 0x00, 0x00, 0x11, 0x00, 0xf8, 0x24, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x1a, 0x11, 0x0d, 0x0a, 0xe8, 0x1c, 0x41, 0x0d, 0x00, 0x00, 0x80, 0x3f,
+    0x0d, 0x00, 0x00, 0x00, 0xbf, 0x10, 0x03,
+};
+
 static void replayIndication(unsigned kind, PaganiMotionDevice *device) {
-    // Service 400 report indication, SUID 0x5678:0x1234, event 1025 at one
-    // QTimer second, three float values (9.80665, 1, -0.5) and accuracy 3.
-    static const uint8_t packet[] = {
-        0x04, 0x00, 0x00, 0x21, 0x00, 0x3c, 0x00, 0x02, 0x39, 0x00, 0x37, 0x00,
-        0x0a, 0x12, 0x09, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
-        0x78, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x21, 0x0d, 0x01,
-        0x04, 0x00, 0x00, 0x11, 0x00, 0xf8, 0x24, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x1a, 0x11, 0x0d, 0x0a, 0xe8, 0x1c, 0x41, 0x0d, 0x00, 0x00, 0x80, 0x3f,
-        0x0d, 0x00, 0x00, 0x00, 0xbf, 0x10, 0x03,
-    };
+    const auto &packet = samplePacket;
     SnsOps ops{};
     ops.context = device;
     ops.now_ms = [](void *) -> uint64_t { return 1010; };
@@ -264,7 +307,10 @@ static void checkSensor(unsigned kind, unsigned usage, unsigned firstAxis) {
     device->release();
 }
 
+#include "pagani-hid-ssc.inc"
+
 int main() {
+    checkSession();
     assert(!PaganiMotionDevice::withSensor(PaganiSensorLight, demand));
     assert(!PaganiMotionDevice::withSensor(PaganiSensorAccel, nullptr));
     checkSensor(PaganiSensorAccel, kHIDUsage_Snsr_Motion_Accelerometer3D, kHIDUsage_Snsr_Data_Motion_AccelerationAxisX);

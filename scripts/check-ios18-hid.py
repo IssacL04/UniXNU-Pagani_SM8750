@@ -98,7 +98,8 @@ def compile_hid(work, hid, graphics, inputs, device, sensors):
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
              [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
-              sensors / 'PaganiMotionDevice.cpp', FIXTURES / 'pagani-hid-abi.cpp', *elements, *dispatch, *device_sources]),
+              sensors / 'PaganiMotionDevice.cpp', sensors / 'PaganiMotionSession.cpp', FIXTURES / 'pagani-hid-abi.cpp',
+              *elements, *dispatch, *device_sources]),
             ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
                                                 *(sensors / (name + '.c') for name in MOTION_CORE), *parser_sources, debug])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
@@ -442,7 +443,7 @@ def main():
         check_reports(work, hid, device, inputs, sensors)
         check_touch_transport(work, inputs, device)
         motion_archive = work / 'libPaganiMotion.a'
-        motion_objects = [work / (name + '.o') for name in ('PaganiMotionDevice', *MOTION_CORE)]
+        motion_objects = [work / (name + '.o') for name in ('PaganiMotionDevice', 'PaganiMotionSession', *MOTION_CORE)]
         subprocess.run(['xcrun', 'ar', 'rcs', motion_archive, *motion_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         touch_archive = work / 'libPaganiTouch.a'
         touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'PaganiGeniTouchController', 'S3910Geni', 'S3910', 'GeniSpi')]
@@ -460,7 +461,8 @@ def main():
                       touch_archive_sha256=hashlib.sha256(touch_archive.read_bytes()).hexdigest(),
                       motion=dict(archive_sha256=hashlib.sha256(motion_archive.read_bytes()).hexdigest(),
                                   members=[obj.name for obj in motion_objects], input_bytes=13, interval_bytes=5,
-                                  ssc_indications=3, boundary_reports=30, authenticated_virtual_slots=len(motion),
+                                  ssc_indications=3, boundary_reports=30, ssc_session_lifecycle=True,
+                                  authenticated_virtual_slots=len(motion),
                                   donor_sensor_personality=sensor_driver['IOPersonalityPublisher'],
                                   donor_sensor_usage_matches=sensor_matches, qrtr_provider_integrated=False),
                       touch_spi_model={'dma': True, 'touchcomm_versions': [1, 2]},
