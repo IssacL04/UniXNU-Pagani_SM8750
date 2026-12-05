@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,73 @@
+@@ -34,6 +34,84 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -46,6 +46,17 @@
 +    "     'IOClass'         = PaganiTouch;"
 +    "     'IOProviderClass' = PaganiTouchController;"
 +    "     'IOMatchCategory' = PaganiTouch;"
++    "   },"
++    "   {"
++    "     'CFBundleIdentifier' = 'com.apple.iokit.IOHIDFamily';"
++    "     'IOClass'         = IOHIDEventDriver;"
++    "     'IOProviderClass' = IOHIDInterface;"
++    "     'IOParentMatch'   = { 'IOProviderClass' = PaganiTouch; };"
++    "     'IOPropertyMatch' = { 'Product' = 'Pagani S3910'; };"
++    "     'Transport'       = SPI;"
++    "     'PrimaryUsagePage' = 13:32;"
++    "     'PrimaryUsage'    = 4:32;"
++    "     'DigitizerCollectionDispatch' = .true.;"
 +    "   },"
 +#endif
 +#if defined(XNU_NATIVE_UFS) && XNU_NATIVE_UFS

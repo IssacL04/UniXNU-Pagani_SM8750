@@ -43,6 +43,8 @@ def catalogue_entries(table):
             value = next(tokens)
             if value == '{':
                 value = dictionary()
+            elif value in ('.true.', '.false.'):
+                value = value == '.true.'
             elif re.fullmatch(r'\d+:\d+', value):
                 value = int(value.split(':')[0])
             else:
@@ -94,12 +96,21 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, famil
     offset, length = struct.unpack('<QQ', smmu['reg'])
     start, physical, span = struct.unpack('<QQQ', nodes['/device-tree/arm-io']['ranges'])
     assert start <= offset and offset + length <= start + span and (physical + offset - start, length) == (0x15000000, 0x100000)
+    assert any(e['IOClass'] == 'IOHIDEventDriver' for e in entries) == touch
     if touch:
         controller = entry('PaganiGeniTouchController')
         assert controller['IOProviderClass'] == 'IOMapper' and controller['IOMatchCategory'] == controller['IOClass']
         assert controller['IOParentMatch'] == {'IOProviderClass': 'IOPlatformDevice', 'IONameMatch': 'qup1-dma'}
         service = entry('PaganiTouch')
         assert service['IOProviderClass'] == 'PaganiTouchController' and service['IOMatchCategory'] == 'PaganiTouch'
+        event_driver = entry('IOHIDEventDriver')
+        assert event_driver['DigitizerCollectionDispatch'] is True  # IOHIDEventDriver requires kOSBooleanTrue.
+        assert event_driver == {
+            'CFBundleIdentifier': 'com.apple.iokit.IOHIDFamily', 'IOClass': 'IOHIDEventDriver',
+            'IOProviderClass': 'IOHIDInterface', 'IOParentMatch': {'IOProviderClass': 'PaganiTouch'},
+            'IOPropertyMatch': {'Product': 'Pagani S3910'}, 'Transport': 'SPI',
+            'PrimaryUsagePage': 13, 'PrimaryUsage': 4, 'DigitizerCollectionDispatch': True,
+        }
     cpu = entry('ArmCpu')
     assert cpu['IOProviderClass'] == 'IOPlatformDevice'
     targets = [key for key, props in nodes.items() if props.get('device_type') == cpu['IONameMatch'].encode() + b'\0']

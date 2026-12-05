@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import subprocess
@@ -87,10 +88,22 @@ def check_reports(work, hid, device, inputs):
     host_env.pop('SDKROOT', None)
     host_env.pop('CCC_OVERRIDE_OPTIONS', None)
     # RTKIT selects the parser's portable scalar types. Its userspace allocator uses calloc/free.
-    subprocess.run(['/usr/bin/cc', '-std=gnu11', '-Wno-multichar', '-DRTKIT=1', '-D__unused=__attribute__((unused))',
-                    '-include', 'string.h', '-I', hid / 'IOHIDFamily', '-I', system / 'IOKit/hidsystem',
-                    '-I', inputs, '-I', device / 'package', *sorted((system / 'IOHIDDescriptorParser').glob('*.c')),
-                    inputs / 'S3910.c', FIXTURES / 'pagani-hid-reports.c', '-o', binary], env=host_env, check=True)
+    # Link the portable parser with the unmodified collection-dispatch methods
+    # from the same pinned release. The fixture supplies in-memory IOKit objects.
+    driver = (hid / 'IOHIDFamily/IOHIDEventDriver.cpp').read_text()
+    methods = []
+    for method in ('getButtonStateFromElements', 'createDigitizerTransducerEventForReport', 'handleDigitizerCollectionReport'):
+        body, = re.findall(r'^[\w* ]+IOHIDEventDriver::' + method + r'\([^\n]*\)\s*\{[\s\S]*?^\}', driver, re.M)
+        methods.append(body)
+    (work / 'digitizer-methods.inc').write_text('\n'.join(methods) + '\n')
+    parser_objects = work / 'host-parser'
+    parser_objects.mkdir()
+    flags = ['-Wno-multichar', '-DRTKIT=1', '-D__unused=__attribute__((unused))',
+             '-I', hid / 'IOHIDFamily', '-I', system / 'IOKit/hidsystem', '-I', inputs, '-I', device / 'package']
+    sources = [*sorted((system / 'IOHIDDescriptorParser').glob('*.c')), inputs / 'S3910.c', FIXTURES / 'pagani-hid-reports.c']
+    subprocess.run(['/usr/bin/cc', '-std=gnu11', *flags, '-include', 'string.h', '-c', *sources], cwd=parser_objects, env=host_env, check=True)
+    subprocess.run(['/usr/bin/c++', '-std=c++17', *flags, '-I', work, FIXTURES / 'pagani-hid-digitizer.cpp',
+                    *[parser_objects / (src.stem + '.o') for src in sources], '-o', binary], env=host_env, check=True)
     subprocess.run([binary], check=True)
 
 
@@ -231,6 +244,7 @@ def main():
         driver, = (d for d in metadata['_PrelinkInfoDictionary'] if d['CFBundleIdentifier'] == 'com.apple.iokit.IOHIDEventDriver')
         keyboard = driver['IOKitPersonalities']['HID Keyboard Driver']
         if (keyboard['IOProviderClass'] != 'IOHIDInterface' or keyboard['IOClass'] != 'IOHIDEventDriver' or
+                keyboard['CFBundleIdentifier'] != 'com.apple.iokit.IOHIDFamily' or
                 {'DeviceUsagePage': 1, 'DeviceUsage': 6} not in keyboard['DeviceUsagePairs'] or
                 keyboard['HIDDefaultBehavior'] != ''):
             raise ValueError('donor keyboard personality does not match the physical key descriptor')
@@ -258,6 +272,7 @@ def main():
                       touch_spi_model={'dma': True, 'touchcomm_versions': [1, 2]},
                       dma_lifecycle_cases=['clean', 'recovered', 'busy', 'reset', 'unmap'],
                       touch_contacts=10, touch_report_bytes=62, buttons_report_bytes=2,
+                      touch_event_driver=keyboard['IOClass'], touch_contact_subsets=1024,
                       hardware_tested=False)
         if args.dtb:
             result['button_wiring'], result['touch_wiring'] = check_wiring(args.dtb, device)
@@ -266,7 +281,7 @@ def main():
         archive.replace(output / archive.name)
         touch_archive.replace(output / touch_archive.name)
         temp_report.replace(report)
-    print('PASS: native button and touch archives, 207 authenticated HID slots, TouchComm v1/v2 over GENI DMA and HID reports')
+    print('PASS: native HID archives, 207 authenticated slots, TouchComm v1/v2 and 1024 contact subsets through IOHIDEventDriver')
 
 
 if __name__ == '__main__':

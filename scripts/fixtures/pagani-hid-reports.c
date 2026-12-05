@@ -53,13 +53,62 @@ static void check_touch(void) {
             assert(value(data, report, collection, 0x0d, 0x51) == (int)id);
             assert(value(data, report, collection, 1, 0x30) == (int)((10 + id) * 32767 / 100));
             assert(value(data, report, collection, 1, 0x31) == (int)((100 - id) * 32767 / 100));
-            HIDUsage flags[2];
-            UInt32 flag_count = 2;
+            HIDUsage flags[3];
+            UInt32 flag_count = 3;
             assert(HIDGetButtonsOnPage(kHIDInputReport, 0x0d, collection, flags, &flag_count,
                                        data, report, sizeof report) == 0);
-            assert(flag_count == (phase == 0 ? 2u : 1u));
-            assert(flags[flag_count - 1] == 0x47 && (phase == 1 || flags[0] == 0x42));
+            assert(flag_count == (phase == 0 ? 3u : 2u));
+            assert(flags[flag_count - 1] == 0x37 && flags[flag_count - 2] == 0x47);
+            assert(phase == 1 || flags[0] == 0x42);
         }
+    }
+    assert(HIDCloseReportDescriptor(data) == 0);
+}
+
+// IOHIDEventDriver visits every Finger collection, including padding beyond
+// Contact Count. Only collections with Data Valid may update a contact ID.
+void check_collection_event(HIDPreparsedDataRef data, uint8_t *report, unsigned mask, unsigned previous);
+
+static void check_sparse_reports(void) {
+    HIDPreparsedDataRef data = open_descriptor(touchDescriptor, sizeof touchDescriptor, 0x0d, 4);
+    struct s3910_frame previous = {0};
+    unsigned previous_mask = 0;
+    const unsigned single[] = {1, 1, 513, 512, 0, 0};
+    const unsigned prefix = sizeof single / sizeof single[0];
+    for (unsigned n = 0; n <= prefix + (1u << S3910_CONTACTS); ++n) {
+        // Hold ID 0 across a second finger, then permute all subsets and lift.
+        unsigned mask = n < prefix ? single[n] : ((n - prefix) * 619u) & ((1u << S3910_CONTACTS) - 1);
+        struct s3910_frame frame = {0};
+        for (unsigned id = 0; id < S3910_CONTACTS; ++id)
+            frame.contact[id] = (struct s3910_contact){100 + id, 200 - id, (mask >> id) & 1};
+        uint8_t report[62];
+        s3910_hid_report(&frame, &previous, report);
+        check_collection_event(data, report, mask, previous_mask);
+        unsigned seen = 0, touching = 0, count = 0;
+        for (unsigned slot = 0; slot < S3910_CONTACTS; ++slot) {
+            unsigned collection = 2 + slot;
+            HIDUsage flags[3];
+            UInt32 length = 3;
+            OSStatus rc = HIDGetButtonsOnPage(kHIDInputReport, 0x0d, collection, flags, &length,
+                                              data, report, sizeof report);
+            if (slot >= report[61]) {
+                assert(rc == kHIDUsageNotFoundErr && length == 0);
+                continue;
+            }
+            assert(rc == 0 && (length == 2 || length == 3));
+            assert(flags[length - 1] == 0x37 && flags[length - 2] == 0x47);
+            unsigned id = value(data, report, collection, 0x0d, 0x51);
+            assert(id < S3910_CONTACTS && !(seen & (1u << id)));
+            seen |= 1u << id;
+            if (length == 3) {
+                assert(flags[0] == 0x42);
+                touching |= 1u << id;
+            }
+            ++count;
+        }
+        assert(count == report[61] && seen == (mask | previous_mask) && touching == mask);
+        previous = frame;
+        previous_mask = mask;
     }
     assert(HIDCloseReportDescriptor(data) == 0);
 }
@@ -87,6 +136,7 @@ static void check_buttons(void) {
 }
 
 int main(void) {
+    check_sparse_reports();
     check_touch();
     check_buttons();
     return 0;
