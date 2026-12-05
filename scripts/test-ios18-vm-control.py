@@ -43,6 +43,8 @@ def linked(tree, tmp):
     readback, = addresses(code, r'mrs\s+x1, SCTLR_EL1\s*$')
     self_loops = re.findall(r'^\s*([0-9a-f]+):\s+b\s+0x\1$', code, re.M)
     stop = min(IMAGE + int(a, 16) for a in self_loops if IMAGE + int(a, 16) > readback)
+    mair_write, = addresses(code, r'msr\s+MAIR_EL1, x0$')
+    mair_start = max(pc for pc in addresses(code, r'mov\s+x0, xzr$') if pc < mair_write)
     windows = {}
     for name in ('copyin_atomic64', 'copyout_atomic64'):
         start_c = symbols['_' + name]
@@ -53,12 +55,12 @@ def linked(tree, tmp):
         calls = addresses(code, r'bl\s+(?:' + '|'.join(map(re.escape, aliases)) + ')$')
         assert closing - 4 in calls and opening < closing - 4
         windows[name] = (opening, closing + 4)
-    return image, symbols, start, stop, windows
+    return image, symbols, start, stop, windows, (mair_start, mair_write + 4)
 
 
 class Cpu:
     def __init__(self, data):
-        image, self.symbols, self.start, self.stop, self.windows = data
+        image, self.symbols, self.start, self.stop, self.windows, mair_setup = data
         self.u = u = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         u.ctl_set_cpu_model(arm.UC_CPU_ARM64_MAX)
         u.ctl_set_tlb_mode(UC_TLB_CPU)
@@ -93,7 +95,11 @@ class Cpu:
         u.cpr_write(3, 4, 1, 1, 0, (3 << 40) | (1 << 31))        # HCR_EL2.API, APK, RW
         u.cpr_write(3, 0, 2, 0, 0, 0x1000)  # TTBR0_EL1
         u.cpr_write(3, 0, 2, 0, 2, 25 | (25 << 16) | (2 << 30) | (2 << 32))
-        u.cpr_write(3, 0, 10, 2, 0, 0xff)   # MAIR_EL1
+        # Execute common_start's initialization of MAIR_EL1 on the emulated CPU.
+        u.emu_start(*mair_setup, count=32)
+        assert u.reg_read(arm.UC_ARM64_REG_PC) == mair_setup[1]
+        mair = u.cpr_read(3, 0, 10, 2, 0)
+        assert [mair >> (8 * i) & 255 for i in (0, 1, 3)] == [0xff, 0x44, 0x00]
         self.baseline = self.symbols['_arm64_native_pan_level']
 
     def model_controls(self, level, flip=0, clear_pan=False):
@@ -189,6 +195,7 @@ def main():
     cpu.model_controls(2, flip=1 << 17)  # outside the platform contract
     cpu.reset()
     Cpu(data).memory()
+    print('PASS: compiled XNU reset code programs MAIR slots 0/1/3 as write-back RAM, Normal NC framebuffer and Device-nGnRnE')
     print('PASS: 80 cold and warm PAN capability combinations and 14 failed control readbacks')
     print('PASS: emulated EL1 page tables reject direct user-page reads/writes with PAN set; '
           'Darwin copyin/copyout windows transfer the value and restore PAN')

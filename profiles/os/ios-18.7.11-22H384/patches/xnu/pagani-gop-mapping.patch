@@ -1,0 +1,67 @@
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2796,7 +2796,7 @@
+ void
+ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ {
+-	unsigned int newMapSize = 0;
++	vm_size_t newMapSize = 0;
+ 	vm_offset_t newVideoVirt = 0;
+ 	boolean_t graphics_now;
+ 	uint32_t delay;
+@@ -2804,6 +2804,7 @@
+ 	if (boot_vinfo) {
+ 		struct vc_info new_vinfo = vinfo;
+ 		boolean_t makeMapping = FALSE;
++		vm_offset_t pageOffset = 0;
+ 
+ 		/*
+ 		 *	Copy parameters
+@@ -2860,7 +2861,8 @@
+ 			gc_acquired = TRUE;
+ 		} else {
+ 			if (makeMapping) {
+-#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
++				/* PKX110 firmware GOP scans reserved DRAM (splash_region). */
++#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ 				/*
+ 				 * Framebuffers would normally use VM_WIMG_RT, which
+ 				 * io_map doesn't support.  However this buffer is set up
+@@ -2872,14 +2874,18 @@
+ #else
+ 				unsigned int flags = VM_WIMG_IO;
+ #endif
+-				if (boot_vinfo->v_length != 0) {
+-					newMapSize = (unsigned int) round_page(boot_vinfo->v_length);
+-				} else {
+-					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
++				vm_size_t length = boot_vinfo->v_length;
++				if (!length) {
++					length = (vm_size_t)new_vinfo.v_height * new_vinfo.v_rowbytes;
+ 				}
+-				newVideoVirt = ml_io_map_unmappable((vm_map_offset_t)new_vinfo.v_physaddr, newMapSize, flags);   /* Allocate address space for framebuffer */
+-			}
+-			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
++				pageOffset = new_vinfo.v_physaddr & PAGE_MASK;
++				if (length > SIZE_MAX - pageOffset - PAGE_MASK) {
++					return;
++				}
++				newMapSize = round_page(pageOffset + length);
++				newVideoVirt = ml_io_map_unmappable(new_vinfo.v_physaddr - pageOffset, newMapSize, flags);
++			}
++			new_vinfo.v_baseaddr = newVideoVirt + pageOffset + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
+ 		}
+ 
+ #if defined(__x86_64__)
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -107,7 +107,8 @@
+ 		virtual_space_start = round_page(virtual_space_start);
+ 
+ 		start = virtual_space_start;
+-		virtual_space_start += round_page(size);
++		/* Reserve every page installed below, including the physical offset. */
++		virtual_space_start += alloc_size;
+ 
+ 		assert(flags == VM_WIMG_WCOMB || flags == VM_WIMG_IO);
+ 

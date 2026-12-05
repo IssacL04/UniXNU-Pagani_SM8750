@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the GOP handoff and Darwin 24 text console before and after IOKit attaches."""
 import argparse
+import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -31,13 +34,13 @@ def run(tree, uefi):
     scripts = Path(__file__).resolve().parent
     board = tomllib.loads((scripts.parent / 'board.toml').read_text())
     cmdline = board['os_overrides']['ios-18.7.11-22H384']['payload']['kernel_args']
-    pkg = uefi / 'Platforms/OnePlus/paganiPkg'
-    platform = (pkg / 'pagani.dsc').read_text()
+    pkg = uefi / Path(board['firmware']['dsc']).parent
+    platform = (uefi / board['firmware']['dsc']).read_text()
     width, height, depth = (int(re.search(r'PcdFrameBuffer' + field + r'\|(\d+)', platform)[1])
                             for field in ('Width', 'Height', 'ColorDepth'))
     assert (width, height, depth) == (1216, 2640, 32)
     memory = (pkg / 'Library/MemoryMapLib/MemoryMapLib.c').read_text()
-    region = re.search(r'\{"Display_Reserved",\s*(0x\w+),\s*(0x\w+)', memory)
+    region = re.search(r'\{"Display_Reserved",\s*(0x\w+),\s*(0x\w+),\s*AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN\}', memory)
     base, size = (int(value, 16) for value in region.groups())
     captured = scripts.parent / 'sysinfo/live.dtb'
     if captured.is_file():
@@ -58,11 +61,37 @@ def run(tree, uefi):
     front = between(video, 'struct vc_info vinfo;', '/*\n * Video Console (Back-End): Icon Control')
     control = between(video, 'static boolean_t gc_acquired ', '#if defined(XNU_TARGET_OS_OSX)\n\n// redraw')
     scanner = between(args, 'typedef boolean_t (*argsep_func_t)', 'boolean_t\nPE_imgsrc_mount_supported')
+    pmap = (xnu / 'osfmk/arm/pmap/pmap.c').read_text()
+    iomap = (xnu / 'osfmk/arm/io_map.c').read_text()
+    routines = (xnu / 'osfmk/arm64/machine_routines.c').read_text()
+    # The selected Mach-O must pass VM_WIMG_WCOMB to the production mapper.
+    obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/video_console.o'
+    code = subprocess.check_output(['llvm-objdump', '--macho', '-d', '--no-show-raw-insn', obj], text=True)
+    call = r'bl\s+_ml_io_map_unmappable\b'
+    call_flags = re.findall(r'mov\s+w2, #(0x[0-9a-f]+|\d+)\s*\n\s*[0-9a-f]+:\s+' + call, code)
+    assert len(re.findall(call, code)) == len(call_flags) and {int(f, 0) for f in call_flags} == {6}, call_flags
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         (work / 'gop.inc').write_text('EFI_STATUS\n' + between(gop, 'SetFrameBufferModeDetails (',
                                                               '\nEFI_STATUS\nCreateFrameBufferConfig'))
         (work / 'xnu-types.inc').write_text('\n'.join(types))
+        (work / 'xnu-iomap.inc').write_text('\n'.join(
+            'static uintptr_t\n' + function(source, name) for source, name in
+            ((pmap, 'pmap_map_bd_with_options'), (pmap, 'pmap_map_bd'), (iomap, 'io_map'),
+             (routines, 'ml_io_map_unmappable'), (routines, 'ml_io_map'))))
+        # Preprocess the selected pmap compile record, including CPU-specific MAIR definitions.
+        record = json.loads((obj.parent / 'pmap.o.json').read_text().strip().rstrip(','))
+        sys.path.insert(0, str(tree / 'scripts'))
+        compile_command = runpy.run_path(str(tree / 'scripts/build-arm-platform.py'))['compile_command']
+        macros = work / 'pmap-macros'
+        subprocess.run([*compile_command(record, record['file'], macros), '-E', '-dM', '-Wno-missing-include-dirs'],
+                       cwd=record['directory'], check=True)
+        names = ('ARM_PTE_(?:TYPE_VALID|AF|NX|PNX|AP|SH|ATTRINDX)|AP_(?:RWNA|RONA)|SH_OUTER_MEMORY|'
+                 'CACHE_ATTRINDX_(?:WRITECOMB|DISABLE|POSTED|POSTED_REORDERED|POSTED_COMBINED_REORDERED)|'
+                 r'PMAP_MAP_BD_\w+|VM_WIMG_(?:IO|WCOMB)|VM_MEM_(?:COHERENT|NOT_CACHEABLE|GUARDED)|'
+                 'MAIR_(?:DISABLE|WRITECOMB)|ARM64_BOARD_CONFIG_BCM2837')
+        constants = re.findall(r'^#define (?:' + names + r')\b.*', macros.read_text(), re.M)
+        (work / 'pte-flags.inc').write_text('\n'.join(constants) + '\n')
         (work / 'xnu-console.inc').write_text(front + control)
         (work / 'xnu-boot.inc').write_text(scanner + '\nvoid\n' + function(pe, 'PE_create_console') +
                                            '\nvoid\n' + function(pe_gen, 'PE_init_printf'))
@@ -79,7 +108,11 @@ def run(tree, uefi):
             cases = [(' '.join(cmdline), 1, 0, 1), ('serial=0', 1, 0, 0), ('-verbose', 1, 0, 0),
                      ('-v', 0, 0, 0), ('-v', 1, 1, 0)]
             for line, display, serial, early in cases:
-                subprocess.run([binary, line, *map(str, (display, serial, stride, early))], check=True)
+                for offset in ((0, 4, 4092) if early else (0,)):
+                    subprocess.run([binary, line, *map(str, (display, serial, stride, early, offset))], check=True)
+    print('PASS: Darwin 24 maps every GOP page as privileged, non-executable, outer-shareable Normal NC; '
+          'the next MMIO mapping is disjoint and uses Device memory, including for unaligned GOP bases')
+    print('PASS: post-VM physical framebuffer replacement and driver-supplied VA handoff release the exact allocation')
     print('PASS: seven pre-IOKit XNU startup checkpoints on GOP, IOKit reacquisition and message replay, '
           'graphics, headless and serial boots at 1216x2640 with tight and padded rows')
 

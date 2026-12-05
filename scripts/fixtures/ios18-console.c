@@ -22,7 +22,6 @@ typedef uintptr_t vm_offset_t, vm_map_offset_t, vm_size_t;
 
 static struct { PE_Video video; } PE_state;
 static uint32_t *fb;
-static const uintptr_t fb_pa = FB_BASE;
 static size_t frame_bytes, maps, allocations;
 static bool serial_console;
 static char *command_line;
@@ -48,19 +47,80 @@ typedef int lck_ticket_t;
 static void *kalloc_data(size_t size, int flags) { assert(flags == Z_WAITOK); ++allocations; return malloc(size); }
 #define kfree_data(ptr, size) free(ptr)
 #define round_page(n) (((n) + 4095ul) & ~4095ul)
+#define trunc_page(n) ((n) & ~4095ul)
 #define TEST_PAGE_SIZE_4K 1
 #define VM_MAP_NULL NULL
-#define VM_WIMG_IO 1
-#define VM_WIMG_WCOMB 6
 static void *kernel_map;
 #define pmap_remove(...) abort()
-#define kmem_free(...) abort()
 #define kprintf(...) ((void)0)
-static uintptr_t ml_io_map_unmappable(uintptr_t pa, size_t size, unsigned flags) {
-    assert(pa == fb_pa && size == round_page(frame_bytes));
-    assert(flags == VM_WIMG_IO || flags == VM_WIMG_WCOMB);
+
+// Supply early VM storage and TLB synchronization. XNU owns the reservation,
+// protection bits, physical addresses and iteration over the actual PTEs.
+#include "pte-flags.inc"
+typedef uintptr_t vm_map_address_t, pt_entry_t;
+typedef unsigned vm_prot_t, kma_flags_t;
+static startup_subsystem_id_t startup_phase;
+static uintptr_t virtual_space_start, map_base;
+static uint64_t *page_table;
+static size_t page_count;
+static pt_entry_t *pmap_pte(void *pmap, uintptr_t va) {
+    assert(va >= map_base && (va - map_base) / 4096 < page_count && !(va & 4095));
+    return &page_table[(va - map_base) / 4096];
+}
+#define PAGE_SIZE 4096
+#define PAGE_MASK (PAGE_SIZE - 1)
+#define kernel_pmap NULL
+#define PT_ENTRY_NULL NULL
+#define pa_to_pte(pa) (pa)
+#define pte_increment_pa(pte) ((pte) += PAGE_SIZE)
+#define ARM_PTE_IS_COMPRESSED(pte, ptr) (false)
+#define write_pte_strong(ptr, value) (*(ptr) = (value))
+#define panic(...) abort()
+#define VM_PROT_WRITE 2
+#define VM_PROT_DEFAULT 3
+enum { KMA_NOFAIL = 1, KMA_PAGEABLE = 2, KMA_DATA = 4, KMA_PERMANENT = 8, VM_KERN_MEMORY_IOKIT = 9 };
+static void *io_submap;
+static uintptr_t late_va, late_pa;
+static size_t late_size;
+static unsigned late_allocations, late_frees;
+static void kmem_alloc(void *map, uintptr_t *addr, size_t size, unsigned flags, unsigned tag) {
+    assert(kernel_map && map == kernel_map && flags == (KMA_NOFAIL | KMA_PAGEABLE | KMA_DATA));
+    assert(tag == VM_KERN_MEMORY_IOKIT && size == late_size && !late_allocations);
+    ++late_allocations;
+    *addr = late_va;
+}
+static void pmap_map(uintptr_t va, uintptr_t start, uintptr_t end, vm_prot_t prot, unsigned flags) {
+    assert(va == late_va && start == late_pa && end == start + late_size);
+    assert(prot == VM_PROT_DEFAULT && flags == VM_WIMG_WCOMB);
+}
+static void kmem_free(void *map, uintptr_t addr, size_t size) {
+    assert(map == kernel_map && addr == late_va && size == late_size && !late_frees);
+    ++late_frees;
+}
+static void flush_mmu_tlb_region(uintptr_t va, unsigned size) {
+    assert(va >= map_base && size && !(size & 4095));
     ++maps;
-    return (uintptr_t)fb;
+}
+#include "xnu-iomap.inc"
+
+static void check_mapping(uintptr_t fb_pa) {
+    size_t mapped = round_page(frame_bytes + (fb_pa & PAGE_MASK));
+    assert(virtual_space_start == map_base + mapped);
+    // Attribute index 1 selects Normal NC and index 3 selects Device-nGnRnE in this kernel.
+    assert(MAIR_WRITECOMB == 0x44 && MAIR_DISABLE == 0);
+    const uint64_t privileged_rw_nx = (3ULL << 53) | (1 << 10) | 3;
+    const uint64_t framebuffer_attrs = privileged_rw_nx | (2 << 8) | (1 << 2);
+    const uint64_t device_attrs = privileged_rw_nx | (3 << 2);
+    // An adjacent peripheral must neither inherit the GOP memory type nor replace its last page.
+    assert(ml_io_map(0x406004, PAGE_SIZE) == map_base + mapped + 4);
+    assert(ml_io_map(0x408000, PAGE_SIZE) == map_base + mapped + 2 * PAGE_SIZE);
+    for (size_t offset = 0; offset < mapped; offset += PAGE_SIZE) {
+        assert(page_table[offset / PAGE_SIZE] == ((trunc_page(fb_pa) + offset) | framebuffer_attrs));
+    }
+    assert(page_table[mapped / PAGE_SIZE] == (0x406000 | device_attrs));
+    assert(page_table[mapped / PAGE_SIZE + 1] == (0x407000 | device_attrs));
+    assert(page_table[mapped / PAGE_SIZE + 2] == (0x408000 | device_attrs));
+    assert(page_table[mapped / PAGE_SIZE + 3] == 0);
 }
 
 static void video_scroll_up(void *start, void *end, void *dest) {
@@ -93,7 +153,7 @@ static void console_write_char(char c) {
 
 static unsigned startup_debug;
 enum { STARTUP_DEBUG_VERBOSE = 1 };
-static startup_subsystem_id_t startup_phase, initialized;
+static startup_subsystem_id_t initialized;
 static struct startup_entry {
     startup_subsystem_id_t subsystem;
     void (*func)(const void *);
@@ -154,17 +214,24 @@ static void check_progress(bool early, unsigned stride) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 6);
+    assert(argc == 7);
     command_line = argv[1];
     bool display = atoi(argv[2]), serial = atoi(argv[3]);
     serial_console = serial;
     unsigned stride = atoi(argv[4]);
     bool early = atoi(argv[5]);
     frame_bytes = (size_t)stride * HEIGHT * 4;
-    uint32_t *guard = malloc(frame_bytes + 8);
-    assert(guard);
-    memset(guard, 0x59, frame_bytes + 8);
-    fb = guard + 1;
+    size_t offset = (size_t)atoi(argv[6]);
+    uintptr_t fb_pa = FB_BASE + offset;
+    size_t buffer_size = round_page(frame_bytes + offset) + 5 * PAGE_SIZE;
+    void *storage = aligned_alloc(PAGE_SIZE, buffer_size);
+    page_count = buffer_size / PAGE_SIZE;
+    page_table = calloc(page_count, sizeof(*page_table));
+    assert(storage && page_table);
+    memset(storage, 0x59, buffer_size);
+    map_base = virtual_space_start = (uintptr_t)storage + PAGE_SIZE;
+    fb = (uint32_t *)(map_base + offset);
+    uint32_t *guard = fb - 1;
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION info = {0};
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE desc = { .Info = &info };
     mFrameBuffer.Mode = &desc;
@@ -179,10 +246,12 @@ int main(int argc, char **argv) {
         assert(DarwinBootVideoFromGop(&mFrameBuffer, video) == EFI_SUCCESS);
         PE_state.video = (PE_Video){ .v_baseAddr = video[0], .v_display = video[1], .v_rowBytes = video[2],
             .v_width = video[3], .v_height = video[4], .v_depth = video[5] };
+        if (offset == 4) PE_state.video.v_length = frame_bytes;
     }
     PE_create_console();
     PE_init_printf(FALSE);
     assert(maps == display && !allocations);
+    if (display) check_mapping(fb_pa);
     assert(gc_graphics_boot == (display && !early && !serial));
     PE_putc('X');
     if (early) {
@@ -202,10 +271,30 @@ int main(int argc, char **argv) {
         kernel_map = &messages;
         messages.msg_bufc[0] = 'K'; messages.msg_bufx = 1;
         PE_init_printf(TRUE);
-        assert(gc_enabled && gc_acquired && allocations && maps == 1);
+        assert(gc_enabled && gc_acquired && allocations && maps == 3);
         expect_glyph(0, 0, 'K', stride);
         vcputc('X');
         expect_glyph(1, 0, 'X', stride);
+        PE_Video invalid = PE_state.video;
+        invalid.v_baseAddr |= 1; // physical address supplied after VM initialization
+        invalid.v_length = SIZE_MAX;
+        initialize_screen(&invalid, kPEBaseAddressChange);
+        assert(maps == 3 && lastVideoVirt == map_base && vinfo.v_baseaddr == (uintptr_t)fb);
+        // Replace the boot mapping with a physical framebuffer after VM startup,
+        // then relinquish the whole allocation when a driver supplies its own VA.
+        PE_Video replacement = PE_state.video;
+        replacement.v_baseAddr |= 1;
+        late_pa = trunc_page(fb_pa);
+        late_size = round_page(frame_bytes + offset);
+        void *backing = aligned_alloc(PAGE_SIZE, late_size);
+        assert(backing);
+        late_va = (uintptr_t)backing;
+        initialize_screen(&replacement, kPEBaseAddressChange);
+        assert(late_allocations == 1 && !late_frees && vinfo.v_baseaddr == late_va + offset);
+        replacement.v_baseAddr = (uintptr_t)fb;
+        initialize_screen(&replacement, kPEBaseAddressChange);
+        assert(late_frees == 1 && !lastVideoMapSize && vinfo.v_baseaddr == (uintptr_t)fb);
+        free(backing);
         for (unsigned y = 0; y < HEIGHT; ++y)
             for (unsigned x = WIDTH; x < stride; ++x) assert(fb[(size_t)y * stride + x] == 0x59595959);
     } else {
@@ -214,5 +303,6 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < frame_bytes / 4; ++i) assert(fb[i] == 0x59595959);
     }
     assert(guard[0] == 0x59595959 && guard[frame_bytes / 4 + 1] == 0x59595959);
-    free(guard);
+    free(page_table);
+    free(storage);
 }
