@@ -110,7 +110,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, required=True, help='assembled Darwin 24 kernel build tree')
     parser.add_argument('--kernelcache', type=Path, help='also execute the fileset header lookup with the 22H384 donor')
+    parser.add_argument('--trust-cache', type=Path, help='include the protected prefix for this static trust cache')
     args = parser.parse_args()
+    if args.trust_cache and not args.kernelcache:
+        parser.error('--trust-cache requires --kernelcache')
     with tempfile.TemporaryDirectory() as directory:
         compiled = bootstrap_code(args.tree.resolve(), Path(directory))
     for window in (256 << 20, 4 * GIB, 8 * GIB):
@@ -142,3 +145,12 @@ if __name__ == '__main__':
         for physical in (0x980000000, 0x9bfe00000):
             run_case(*compiled, physical, image.base & -BLOCK, 4 * GIB, image.base % BLOCK, member=member)
         print('PASS: donor member header selected the collection bootstrap block at both physical bases')
+        if args.trust_cache:
+            length = args.trust_cache.stat().st_size
+            assert 0 < length <= 16 << 20
+            cache_start = ((image.base & -0x4000) - length) & -0x4000
+            window_base = cache_start & -BLOCK
+            for physical in (0x980000000, 0x9bfe00000):
+                run_case(*compiled, physical, window_base, 4 * GIB, image.base - window_base, member=member)
+            print(f'PASS: {length}-byte static cache, virtual window {window_base:#x}, '
+                  f'collection offset {image.base - window_base:#x}')

@@ -41,6 +41,81 @@ static uint32_t U32(const void *p) { uint32_t v; memcpy(&v, p, sizeof(v)); retur
     return validate
 
 
+def check_placement(tree, tmp, donor, bundle, adt, decode):
+    size = len(bundle)
+    driver = tree / 'drivers/PaganiDarwinBoot/DarwinBootPkg/Driver'
+    source = (driver / 'DarwinBoot.c').read_text()
+    vm = (tree / '.cache/xnu-work/osfmk/arm64/arm_vm_init.c').read_text()
+    def include(name, text, begin, end):
+        start = text.index(begin)
+        (tmp / (name + '.inc')).write_text(text[start:text.index(end, start)])
+
+    include('loader-types', source, 'typedef struct {', 'STATIC EFI_HANDLE')
+    include('reserve-cache', source, 'STATIC\nEFI_STATUS\nReserveStaticTrustCache (', 'STATIC\nEFI_STATUS\nAllocateWindow (')
+    include('adt-node', source, 'STATIC\nBOOLEAN\nAdtNode (', 'STATIC\nBOOLEAN\nValidTrustCaches (')
+    include('copy-cache', source, '  if (TrustCaches != NULL) {\n    CopyMem', '  FreePool (Image);')
+    include('place-cache', source, '  ArgsAddress = ALIGN_VALUE', '  ZeroMem ((VOID *)(UINTN)Address')
+    include('xnu-cache', vm, '\tDTEntry memory_map;\n\tint err;\n\n\t// Device Tree portion', '\tconst DTMemoryMapRange *auxKC_range')
+    sys.path.insert(0, str(tree / 'kits/XnuPrelink'))
+    from kc_image import Image
+    collection = Image(donor.read_bytes())
+    lowest = min(s['va'] for s in collection.segments if s['size'])
+    hdrs = tree / 'refer/edk2/MdePkg/Include'
+    u64 = ctypes.c_uint64
+    for development in (0, 1):
+        library = tmp / f'placement-{development}.so'
+        subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-fshort-wchar', '-shared', '-fPIC',
+                        f'-DDEVELOPMENT={development}', '-I', tmp, '-I', driver, '-I', hdrs, '-I', hdrs / 'AArch64',
+                        Path(__file__).parent / 'fixtures/darwinboot-static-trust.c', '-o', library], check=True)
+        lib = ctypes.CDLL(str(library))
+        lib.plan.argtypes = (u64, ctypes.c_uint32, u64, u64, u64, u64, ctypes.POINTER(u64))
+        lib.plan.restype = u64
+        lib.transfer.argtypes = (u64, u64, u64, ctypes.c_void_p, u64)
+        lib.protect.argtypes = (u64, u64, u64, u64, u64, ctypes.POINTER(u64))
+        result = (u64 * 6)()
+        region = (u64 * 2)()
+        for pa in (0x980000000, 0x9bfe00000):
+            for span in (56, 0x4000, 0x4001, size, 2 << 20, 16 << 20):
+                assert lib.plan(lowest, 2, pa, span, 4 << 30, len(adt), result) == 0
+                base, cache, args, tree_addr, ram_end, used = result
+                va = base + cache - pa
+                assert va == ((lowest & ~0x3fff) - span) & ~0x3fff
+                assert base == va & ~0x1fffff and pa <= cache
+                assert va + ((span + 0x3fff) & ~0x3fff) <= lowest
+                assert pa + lowest - base < args < tree_addr < ram_end <= pa + used <= pa + (4 << 30)
+                assert lib.protect(lowest, base, pa, cache, span, region) == 1
+                assert tuple(region) == (va, span)
+            # Replay the old trailer placement through both XNU configurations.
+            assert lib.protect(lowest, base, pa, ram_end, size, region) == (0 if development else -1)
+            assert tuple(region) == (0, 0)
+        assert lib.plan(0x4000, 2, pa, size, 4 << 30, len(adt), result) != 0
+        assert lib.plan(lowest, 2, pa, size, 4 << 20, len(adt), result) != 0
+        for subtype, length in ((0, size), (2, 0)):
+            assert lib.plan(lowest, subtype, pa, length, 4 << 30, len(adt), result) == 0
+            assert result[0] == (lowest if subtype == 0 else lowest & ~0x1fffff)
+            assert result[1] == result[4]
+        # Back the planned addresses with real memory, then decode the ADT DarwinBoot handed off.
+        memory = ctypes.create_string_buffer((10 << 20) + len(adt))
+        pa = (ctypes.addressof(memory) + (2 << 20) - 1) & -(2 << 20)
+        capacity = len(memory) - (pa - ctypes.addressof(memory))
+        assert lib.plan(lowest, 2, pa, size, capacity, len(adt), result) == 0
+        base, cache, _, tree_addr, _, used = result
+        assert pa < cache < cache + size < tree_addr < tree_addr + len(adt) < pa + used <= pa + capacity
+        ctypes.memset(cache - 1, 0xa5, size + 2)
+        ctypes.memmove(tree_addr, adt, len(adt))
+        assert lib.transfer(tree_addr, len(adt), cache, bundle, size)
+        assert ctypes.string_at(cache - 1, size + 2) == b'\xa5' + bundle + b'\xa5'
+        actual = decode(ctypes.string_at(tree_addr, len(adt)))
+        handed_off = struct.unpack('<QQ', actual['/device-tree/chosen/memory-map']['TrustCache'])
+        assert handed_off == (cache, size)
+        assert lib.protect(lowest, base, pa, *handed_off, region) == 1
+        assert tuple(region) == (base + cache - pa, size)
+    print('PASS: DarwinBoot copied the FAT module, bound its address and exact length in the generated ADT, '
+          'and Darwin 24 accepted the decoded property')
+    print(f'PASS: RELEASE and DEVELOPMENT request read-only NX mappings for the {size}-byte static cache; '
+          'two physical bases, six sizes, legacy trailer and absent cache')
+
+
 def main():
     device = Path(__file__).resolve().parents[1]
     ctx = Context(cli.parser().parse_args(['status', '-D', str(device), '--os', '18', *sys.argv[1:]]))
@@ -68,6 +143,7 @@ def main():
         readback = subprocess.check_output(['mtype', '-i', image, '::/' + str(relative)])
         check.assertEqual(readback, bundle)
         check.assertTrue(validate(readback, len(readback)))
+        check_placement(tree, tmp, cached / 'kernelcache.decompressed', readback, adt, decode)
         for invalid in (static, system, bundle[:-1], struct.pack('<II', 1, 4) + bundle[8:]):
             check.assertFalse(validate(invalid, len(invalid)))
 
