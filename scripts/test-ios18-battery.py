@@ -13,6 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, required=True)
     parser.add_argument('--dtb', type=Path, required=True)
+    parser.add_argument('--linked-adsp', action='store_true', help='expect the native battery manager channel')
     args = parser.parse_args()
     tree = args.tree.resolve()
     sys.path.insert(0, str(tree / 'scripts'))
@@ -35,7 +36,7 @@ def main():
     source = tree / 'drivers/PaganiBattery'
     build = tree / 'build/pagani-battery'
     report = json.loads((build / 'build-report.json').read_text())
-    assert report['builtin'] and report['adsp_header'] is None and report['staged_initializer'] is None
+    assert report['builtin'] and bool(report['adsp_header']) == args.linked_adsp and report['staged_initializer'] is None
     archive = build / 'libPaganiBattery.a'
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == report['archive_sha256']
     for name in ('BatteryI2c.h', 'BatteryGauge.h', 'PaganiBattery.cpp', 'PaganiBatteryService.cpp'):

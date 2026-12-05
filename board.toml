@@ -164,7 +164,7 @@ fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1
 source = "device:dts/oneplus13t-ios18.dts"
 
 [os_overrides."ios-18.7.11-22H384".components]
-include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiBattery", "PaganiHaptics", "PaganiTorch", "PaganiInput", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
+include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiAdsp", "PaganiBattery", "PaganiHaptics", "PaganiTorch", "PaganiInput", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
 
 [os_overrides."ios-18.7.11-22H384".kernel]
 defconfig = "oneplus13t_ios18_defconfig"
@@ -175,6 +175,7 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "build-libpthread-kernel.py",
   "component:PaganiArmCpu",
+  "component:PaganiAdsp",
   "component:PaganiBattery",
   "component:PaganiHaptics",
   "component:PaganiTorch",
