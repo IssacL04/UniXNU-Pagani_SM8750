@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,59 @@
+@@ -34,6 +34,66 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -32,6 +32,13 @@
 +    "     'IOClass'         = PaganiButtons;"
 +    "     'IOProviderClass' = ArmDTPlatform;"
 +    "     'IOMatchCategory' = PaganiButtons;"
++    "   },"
++#endif
++#if defined(XNU_PAGANI_TOUCH) && XNU_PAGANI_TOUCH
++    "   {"
++    "     'IOClass'         = PaganiTouch;"
++    "     'IOProviderClass' = PaganiTouchController;"
++    "     'IOMatchCategory' = PaganiTouch;"
 +    "   },"
 +#endif
 +#if defined(XNU_NATIVE_UFS) && XNU_NATIVE_UFS

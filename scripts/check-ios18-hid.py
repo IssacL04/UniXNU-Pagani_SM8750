@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the physical button service and qualify its HID ABI and reports for 22H384."""
+"""Build the native PKX110 HID archives and qualify their ABI, reports and touch transport."""
 import argparse
 import hashlib
 import json
@@ -12,7 +12,7 @@ import tempfile
 from iofamily_abi import match_donor, object_slots
 from fileset_emit import prelink_info
 from kc_image import Image
-from kernel_target import TRIPLE
+from kernel_target import TRIPLE, check_object
 
 TREE = Path(__file__).resolve().parents[1]
 FIXTURES = TREE / 'scripts/fixtures'
@@ -31,7 +31,7 @@ def pinned_source(name, revision):
     return source
 
 
-def compile_buttons(work, hid, graphics, inputs, device):
+def compile_hid(work, hid, graphics, inputs, device):
     xnu = TREE / '.cache/xnu-work'
     include = work / 'include'
     for name, path in {
@@ -61,16 +61,22 @@ def compile_buttons(work, hid, graphics, inputs, device):
                     '-F', TREE / '.cache/fakeroot/System/Library/Frameworks', '-I', sdk / 'usr/include',
                     '-isysroot', sdk, '-x', 'c++', '-std=gnu++2b', '-D__IIG=1',
                     '-DDRIVERKIT_PRIVATE=1', '-DTARGET_OS_DRIVERKIT=1'], check=True)
-    record = TREE / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
-    record = json.loads(record.read_text().strip().rstrip(','))
+    objdir = TREE / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     compile_command = runpy.run_path(str(TREE / 'scripts/build-arm-platform.py'))['compile_command']
-    for source in (inputs / 'PaganiButtons.cpp', FIXTURES / 'pagani-hid-abi.cpp'):
-        cmd = compile_command(record, source, work / (source.stem + '.o'))
-        subprocess.run([*cmd, '-I', include, '-I', inputs, '-I', TREE / 'kits/Sm8750Platform',
-                        '-I', device / 'package', '-idirafter', sdk / 'usr/include',
-                        f'-fdebug-prefix-map={work}=pagani-hid-generated', f'-DPAGANI_DONOR_HID_BYTES={HID_BASE_BYTES}'],
-                       cwd=record['directory'], check=True)
-    return work / 'PaganiButtons.o'
+    spi = TREE / 'drivers/QcomGeniSpi'
+    for recipe, sources in (
+            ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
+             [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', FIXTURES / 'pagani-hid-abi.cpp']),
+            ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c'])):
+        record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
+        for source in sources:
+            obj = work / (source.stem + '.o')
+            cmd = compile_command(record, source, obj)
+            subprocess.run([*cmd, '-I', include, '-I', inputs, '-I', spi, '-I', TREE / 'kits/Sm8750Platform',
+                            '-I', device / 'package', '-idirafter', sdk / 'usr/include',
+                            f'-fdebug-prefix-map={work}=pagani-hid-generated', f'-DPAGANI_DONOR_HID_BYTES={HID_BASE_BYTES}'],
+                           cwd=record['directory'], check=True)
+            check_object(obj.read_bytes(), source.name)
 
 
 def check_reports(work, hid, device, inputs):
@@ -88,7 +94,24 @@ def check_reports(work, hid, device, inputs):
     subprocess.run([binary], check=True)
 
 
-def check_button_wiring(dtb, device):
+def check_touch_transport(work, inputs):
+    spi = TREE / 'drivers/QcomGeniSpi'
+    env = dict(os.environ, PATH=os.defpath)
+    env.pop('SDKROOT', None)
+    env.pop('CCC_OVERRIDE_OPTIONS', None)
+    flags = ['-Wall', '-Wextra', '-Werror', '-I', spi]
+    objects = []
+    for source in (inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c'):
+        obj = work / ('host-' + source.stem + '.o')
+        subprocess.run(['/usr/bin/cc', '-std=c11', *flags, '-c', source, '-o', obj], env=env, check=True)
+        objects.append(obj)
+    binary = work / 'touch-spi'
+    subprocess.run(['/usr/bin/c++', '-std=c++17', *flags, inputs / 'Test/s3910-geni.cpp', *objects, '-o', binary],
+                   env=env, check=True)
+    subprocess.run([binary], check=True)
+
+
+def check_wiring(dtb, device):
     from unixnu.devicetree import read_fdt, registers
     root = read_fdt(dtb.read_bytes())
     nodes = list(root.walk())
@@ -117,17 +140,42 @@ def check_button_wiring(dtb, device):
         'PAGANI_PON_POWER': 1 << power_irq[2], 'PAGANI_PON_VOLUME_UP': 1 << up_irq[2],
         'PAGANI_PLUS_KEY_GPIO': plus_pin,
     }
+    touch, = (node for node in nodes if node.enabled() and 'compatible' in node.properties and
+              'synaptics,tcm-spi-hbp' in node.strings('compatible') and node.strings('chip-name') == ['S3910'])
+    se, wrapper = touch.parent, touch.parent.parent
+    smmu_handle, sid, mask = wrapper.cells('iommus')
+    irq_handle, irq_pin, _ = touch.cells('synaptics,irq-gpio')
+    reset_handle, reset_pin, _ = touch.cells('synaptics,reset-gpio')
+    if (not se.enabled() or not wrapper.enabled() or 'qcom,spi-geni' not in se.strings('compatible') or
+            'qcom,geni-se-qup' not in wrapper.strings('compatible') or mask or
+            irq_handle != reset_handle or handles[irq_handle] is not tlmm or
+            touch.scalar('synaptics,irq-on-state') or touch.scalar('synaptics,spi-mode') or
+            touch.scalar('reg') or touch.cells('interrupts')[0] != irq_pin):
+        raise ValueError('expected PKX110 HBP on GENI mode 0, CS0 with active-low ATTN and an exact stream ID')
+    voltage = {}
+    for rail in ('vdd', 'vcc'):
+        regulator = handles[touch.scalar(rail + '-supply')]
+        uv = regulator.scalar('regulator-min-microvolt')
+        if uv % 1000 or uv != regulator.scalar('regulator-max-microvolt'):
+            raise ValueError(f'expected fixed {rail} voltage')
+        voltage['PAGANI_TOUCH_' + rail.upper() + '_MV'] = uv // 1000
+    smmu, = registers(handles[smmu_handle])
+    touch_checks = {'PAGANI_TOUCH_SE': registers(se)[0][0], 'PAGANI_TOUCH_WRAPPER': registers(wrapper)[0][0],
+                    'PAGANI_TOUCH_SMMU': smmu[0], 'PAGANI_TOUCH_SMMU_SIZE': smmu[1], 'PAGANI_TOUCH_SMMU_SID': sid,
+                    'PAGANI_TOUCH_HZ': touch.scalar('spi-max-frequency'), 'PAGANI_TOUCH_RESET': reset_pin,
+                    'PAGANI_TOUCH_ATTN': irq_pin, 'PAGANI_TOUCH_RESET_MS': touch.scalar('synaptics,reset-active-ms'),
+                    'PAGANI_TOUCH_POWER_MS': touch.scalar('synaptics,power-delay-ms'), **voltage}
     code = '#include "PaganiPeripherals.h"\n' + ''.join(
-        f'_Static_assert({key} == {value}, "{key}");\n' for key, value in checks.items())
+        f'_Static_assert({key} == {value}, "{key}");\n' for key, value in {**checks, **touch_checks}.items())
     subprocess.run(['/usr/bin/cc', '-std=c11', '-fsyntax-only', '-x', 'c', '-I', device / 'package', '-'],
                    input=code, text=True, check=True)
-    return checks
+    return checks, touch_checks
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernelcache', type=Path, required=True)
-    parser.add_argument('--dtb', type=Path, help='also check physical button wiring against the captured PKX110 FDT')
+    parser.add_argument('--dtb', type=Path, help='also check button and touch wiring against the captured PKX110 FDT')
     parser.add_argument('--device', type=Path, default=os.environ.get('UNIXNU_DEVICE'),
                         required='UNIXNU_DEVICE' not in os.environ)
     args = parser.parse_args()
@@ -146,10 +194,12 @@ def main():
     graphics = pinned_source('IOGraphics', GRAPHICS_REV)
     with tempfile.TemporaryDirectory(dir=build) as folder:
         work = Path(folder)
-        obj = compile_buttons(work, hid, graphics, inputs, device)
+        compile_hid(work, hid, graphics, inputs, device)
+        obj = work / 'PaganiButtons.o'
         slots = object_slots(obj, '__ZTV13PaganiButtons')
         probe = object_slots(work / 'pagani-hid-abi.o', '__ZTV17PaganiHidAbiProbe')
-        if (len(slots) != 207 or any(sig[0] != 1 for _, sig in slots)
+        touch = object_slots(work / 'PaganiTouch.o', '__ZTV11PaganiTouch')
+        if (len(slots) != 207 or [sig for _, sig in slots] != [sig for _, sig in touch] or any(sig[0] != 1 for _, sig in slots)
                 or [sig for _, sig in slots] != [sig for _, sig in probe]):
             raise ValueError('expected 207 authenticated IOHIDDevice slots')
         getter, = [i for i, (name, _) in enumerate(slots) if name == '__ZNK13PaganiButtons12getMetaClassEv']
@@ -162,7 +212,16 @@ def main():
                 {'DeviceUsagePage': 1, 'DeviceUsage': 6} not in keyboard['DeviceUsagePairs'] or
                 keyboard['HIDDefaultBehavior'] != ''):
             raise ValueError('donor keyboard personality does not match the physical key descriptor')
+        multitouch, = (d for d in metadata['_PrelinkInfoDictionary']
+                       if d['CFBundleIdentifier'] == 'com.apple.driver.AppleMultitouchDriver')
+        screen, = (p for p in multitouch['IOKitPersonalities'].values()
+                   if p.get('IOProviderClass') == 'IOHIDInterface' and
+                   {'DeviceUsagePage': 13, 'DeviceUsage': 4} in p.get('DeviceUsagePairs', []))
         check_reports(work, hid, device, inputs)
+        check_touch_transport(work, inputs)
+        touch_archive = work / 'libPaganiTouch.a'
+        touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'S3910Geni', 'S3910', 'GeniSpi')]
+        subprocess.run(['xcrun', 'ar', 'rcs', touch_archive, *touch_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         archive = work / 'libPaganiButtons.a'
         subprocess.run(['xcrun', 'ar', 'rcs', archive, obj], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         output = TREE / 'build/pagani-input'
@@ -171,15 +230,20 @@ def main():
                       kernel_target=TRIPLE, authenticated_virtual_slots=len(slots),
                       buttons_class='PaganiButtons', base_instance_bytes=HID_BASE_BYTES, event_driver=keyboard['IOClass'],
                       buttons_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+                      touch_class='PaganiTouch', touch_provider='PaganiTouchController',
+                      donor_touchscreen_match={'class': screen['IOClass'], 'manufacturer': screen['Manufacturer']},
+                      touch_archive_sha256=hashlib.sha256(touch_archive.read_bytes()).hexdigest(),
+                      touch_spi_model={'dma': True, 'touchcomm_versions': [1, 2]},
                       touch_contacts=10, touch_report_bytes=62, buttons_report_bytes=2,
                       hardware_tested=False)
         if args.dtb:
-            result['button_wiring'] = check_button_wiring(args.dtb, device)
+            result['button_wiring'], result['touch_wiring'] = check_wiring(args.dtb, device)
         temp_report = work / 'hid-abi.json'
         temp_report.write_text(json.dumps(result, indent=2) + '\n')
         archive.replace(output / archive.name)
+        touch_archive.replace(output / touch_archive.name)
         temp_report.replace(report)
-    print('PASS: PaganiButtons archive, 207 authenticated slots, donor keyboard match and physical reports')
+    print('PASS: native button and touch archives, 207 authenticated HID slots, TouchComm v1/v2 over GENI DMA and HID reports')
 
 
 if __name__ == '__main__':

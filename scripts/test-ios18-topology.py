@@ -63,7 +63,7 @@ def catalogue_entries(table):
     return entries
 
 
-def check_personalities(temp, objdir, nodes, ufs, battery, buttons, family_plist):
+def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, family_plist):
     obj = objdir.parents[1] / 'iokit/DEVELOPMENT/KernelConfigTables.cpo'
     section = temp / 'personalities'
     subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__cstring={section}', obj, temp / 'table.o'],
@@ -82,6 +82,10 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, family_plist
         if enabled:
             service = entry(name)
             assert service['IOProviderClass'] == platform['IOClass'] and service['IOMatchCategory'] == name
+    assert any(e['IOClass'] == 'PaganiTouch' for e in entries) == touch
+    if touch:
+        service = entry('PaganiTouch')
+        assert service['IOProviderClass'] == 'PaganiTouchController' and service['IOMatchCategory'] == 'PaganiTouch'
     cpu = entry('ArmCpu')
     assert cpu['IOProviderClass'] == 'IOPlatformDevice'
     targets = [key for key, props in nodes.items() if props.get('device_type') == cpu['IONameMatch'].encode() + b'\0']
@@ -98,7 +102,7 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, family_plist
             assert entry(name) == published[name], name
     print(f'PASS: compiled IOKit table matches the board and eight CPU nodes, '
           f'battery {"enabled" if battery else "off"}, buttons {"enabled" if buttons else "off"}, '
-          f'UFS root {"enabled" if ufs else "off"}, native storage personalities {2 if family_plist else 0}')
+          f'touch {"enabled" if touch else "off"}, UFS root {"enabled" if ufs else "off"}, native storage personalities {2 if family_plist else 0}')
 
 
 def check_timer(temp, objdir, env, nodes):
@@ -202,7 +206,7 @@ def main():
         ufs = flags.get('XNU_NATIVE_UFS') == '1'
         family_plist = ctx.tree / 'refer/IOStorageFamily/Info.plist' if ufs and flags.get('XNU_NATIVE_UFS_FAMILY_ARCHIVE') else None
         check_personalities(temp, objdir, nodes, ufs, flags.get('XNU_PAGANI_BATTERY') == '1',
-                            flags.get('XNU_PAGANI_BUTTONS') == '1', family_plist)
+                            flags.get('XNU_PAGANI_BUTTONS') == '1', flags.get('XNU_PAGANI_TOUCH') == '1', family_plist)
         check_timer(temp, objdir, env, nodes)
         check_registration(temp, ctx.tree, compiled)
         ids = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['reg'])[0] for i in range(8)]
