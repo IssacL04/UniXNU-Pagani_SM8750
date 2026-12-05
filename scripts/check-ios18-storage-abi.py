@@ -9,12 +9,33 @@ import subprocess
 
 from kernel_target import TRIPLE
 from iofamily_abi import object_slots, match_donor
+from fileset_emit import prelink_info
+from kc_image import Image
 
 TREE = Path(__file__).resolve().parents[1]
 
 FAMILY = 'com.apple.iokit.IOStorageFamily'
 BASE = 'IOBlockStorageDevice'
 REVISION = '1b96f8f04b9dff4dc0277ac43625bf694e62c5aa'
+
+
+def raw_media_personalities(donor):
+    _, metadata = prelink_info(Image(donor))
+    bundles = {d['CFBundleIdentifier']: d for d in metadata['_PrelinkInfoDictionary']}
+    apfs = bundles['com.apple.filesystems.apfs']
+    if FAMILY not in apfs['OSBundleLibraries']:
+        raise ValueError('APFS is missing its storage family dependency')
+    # IOBlockStorageDevice::init publishes Generic. IOBlockStorageDriver publishes a whole IOMedia
+    # with an empty content hint; both 22H384 windows are raw APFS containers.
+    block = bundles[FAMILY]['IOKitPersonalities']['IOBlockStorageDriver']
+    whole = apfs['IOKitPersonalities']['AppleAPFSContainerSchemeWholeDisk']
+    if (block['IOProviderClass'], block['IOClass'], block['IOPropertyMatch']) != (
+            BASE, 'IOBlockStorageDriver', {'device-type': 'Generic'}):
+        raise ValueError('the donor storage driver does not match the generic block device')
+    if (whole['IOProviderClass'], whole['IOClass'], whole['IOPropertyMatch']) != (
+            'IOMedia', 'AppleAPFSContainerScheme', [{'Whole': True}]):
+        raise ValueError('the donor APFS container scheme does not match whole media')
+    return [block['IOClass'], whole['IOClass']]
 
 
 def main():
@@ -59,10 +80,12 @@ def main():
     if digest != '557ccde6e0a233594a7328df5177a77c2976e23e4c5dbb6132829bc0ed50fb70':
         parser.error('expected the decompressed n841ap 22H384 kernelcache')
     match_donor(donor, signatures, getter, FAMILY, BASE)
+    media_drivers = raw_media_personalities(donor)
     report.write_text(json.dumps(dict(source_revision=REVISION, kernelcache_sha256=digest, kernel_target=TRIPLE,
                                       driver_object_sha256=hashlib.sha256(ufs.read_bytes()).hexdigest(),
                                       base_object_sha256=hashlib.sha256(obj.read_bytes()).hexdigest(),
                                       public_base_imports=sorted(base_imports),
+                                      whole_media_driver_classes=media_drivers,
                                       authenticated_virtual_slots=len(slots), donor_metaclass=BASE,
                                       hardware_tested=False), indent=2) + '\n')
     print(f'PASS: {len(slots)} authenticated NativeUfsBlock slots match public {BASE} and its 22H384 donor class')

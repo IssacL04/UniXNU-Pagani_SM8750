@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
 
 CACHE = 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
 VERSION = 'System/Library/CoreServices/SystemVersion.plist'
@@ -74,6 +75,17 @@ def extract(image, member, tmp, library=None):
     if not output.stat().st_size:
         raise ValueError(f'{member}: empty or missing file')
     return output
+
+
+def volume_identity(image, expected):
+    # Ask the same APFS reader that extracts the files to identify its mounted volume.
+    # The top-level ID in its listing identifies the container.
+    listing = subprocess.check_output(['7z', 'l', '-slt', '-tAPFS', image, VERSION], text=True)
+    header = listing.split('\n----------\n', 1)[0]
+    ids = re.findall(r'^vol_uuid: ([0-9a-fA-F]{32})$', header, re.MULTILINE)
+    if len(ids) != 1 or uuid.UUID(ids[0]) != uuid.UUID(expected):
+        raise ValueError(f'{image}: APFS volume UUIDs {ids} differ from the configured root volume {expected}')
+    return str(uuid.UUID(ids[0])).upper()
 
 
 def check_signature(data, offset, size, trusted, page_shift):
@@ -197,7 +209,7 @@ def main():
     results = {}
     with tempfile.TemporaryDirectory(dir=tree / 'build') as directory, args.userdata.open('rb') as packed:
         tmp = Path(directory)
-        for name, dmg, size, _, _, digest in windows:
+        for name, dmg, size, identity, _, digest in windows:
             image = tmp / 'volume.apfs'
             packed.seek(offsets[name])
             sha = hashlib.sha256()
@@ -212,6 +224,7 @@ def main():
                     remaining -= len(chunk)
             if sha.hexdigest() != digest:
                 raise ValueError(f'{name}: UFS window differs from pinned image')
+            volume_uuid = volume_identity(image, identity)
             version = plistlib.loads(extract(image, VERSION, tmp).read_bytes())
             if (version['ProductBuildVersion'], version['ProductVersion']) != ('22H384', '18.7.11'):
                 raise ValueError(f'{name}: unexpected system version')
@@ -224,7 +237,7 @@ def main():
                     or 24 + struct.unpack_from('<I', module, 20)[0] * 24 != len(module)):
                 raise ValueError(f'{name}: invalid original trust cache')
             trusted = {(cdhash, kind) for cdhash, kind in struct.iter_unpack('<20sB3x', module[24:])}
-            volume = dict(volume_sha256=digest, trust_cache_member=member)
+            volume = dict(volume_uuid=volume_uuid, volume_sha256=digest, trust_cache_member=member)
             if name == 'os':
                 files = {}
                 for path, kind in PROGRAMS.items():
