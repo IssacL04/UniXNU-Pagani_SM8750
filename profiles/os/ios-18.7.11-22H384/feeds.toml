@@ -42,3 +42,11 @@ kind = "refer"
 git = "https://github.com/apple-oss-distributions/IOHIDFamily.git"
 ref = "IOHIDFamily-2238.120.5"
 commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
+
+# IOHIDTypes.h imports the graphics types even for an input-only device.
+[[source]]
+name = "IOGraphics"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOGraphics.git"
+ref = "IOGraphics-599"
+commit = "4d3fd008c80d1414c9da8f02ea67d534b47158c2"

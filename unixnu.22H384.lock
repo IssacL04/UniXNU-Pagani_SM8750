@@ -3,11 +3,20 @@
 [source."AvailabilityVersions"]
 commit = "2f2dc3dd7fadd28f600d7ef517737ea99be4b94f"
 
+[source."IOGraphics"]
+commit = "4d3fd008c80d1414c9da8f02ea67d534b47158c2"
+
+[source."IOHIDFamily"]
+commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
+
 [source."IOStorageFamily"]
 commit = "1b96f8f04b9dff4dc0277ac43625bf694e62c5aa"
 
 [source."corecrypto-2023"]
 commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
+
+[source."edk2"]
+commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
 
 [source."libdispatch"]
 commit = "934ff27e48ab7a6ee799442c5f19ebbb990567e8"
