@@ -1,0 +1,19 @@
+/include/ "oneplus13t.dts"
+
+// The HBP SPI engine is one consumer of the wrapper's shared DMA stream.
+// Give the domain its own nub so a mapper can serve all QUP1 clients.
+&smmu {
+    status = "okay";
+    unixnu,adt-name = "apps-smmu";
+    #iommu-cells = <2>;
+    dma-coherent;
+};
+/ {
+    qup1-dma {
+        compatible = "oneplus,pkx110-qup1-dma";
+        unixnu,adt-name = "qup1-dma";
+        iommus = <&smmu 0xa3 0>;
+        qcom,iommu-geometry = <0 0x40000000 0 0x10000000>;
+        dma-coherent;
+    };
+};

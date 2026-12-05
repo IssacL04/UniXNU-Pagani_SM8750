@@ -160,6 +160,9 @@ remove = ["payload.skip_setup_tool", "payload.skip_setup_args"]
 boot_logo = "applelogo@1792~iphone.im4p"
 fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
+[os_overrides."ios-18.7.11-22H384".device_tree]
+source = "device:dts/oneplus13t-ios18.dts"
+
 [os_overrides."ios-18.7.11-22H384".components]
 include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiBattery", "PaganiInput", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
 

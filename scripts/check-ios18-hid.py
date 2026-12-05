@@ -66,7 +66,7 @@ def compile_hid(work, hid, graphics, inputs, device):
     spi = TREE / 'drivers/QcomGeniSpi'
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
-             [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', FIXTURES / 'pagani-hid-abi.cpp']),
+             [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp', FIXTURES / 'pagani-hid-abi.cpp']),
             ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c'])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
         for source in sources:
@@ -94,7 +94,7 @@ def check_reports(work, hid, device, inputs):
     subprocess.run([binary], check=True)
 
 
-def check_touch_transport(work, inputs):
+def check_touch_transport(work, inputs, device):
     spi = TREE / 'drivers/QcomGeniSpi'
     env = dict(os.environ, PATH=os.defpath)
     env.pop('SDKROOT', None)
@@ -109,6 +109,23 @@ def check_touch_transport(work, inputs):
     subprocess.run(['/usr/bin/c++', '-std=c++17', *flags, inputs / 'Test/s3910-geni.cpp', *objects, '-o', binary],
                    env=env, check=True)
     subprocess.run([binary], check=True)
+
+    # Compile the production provider against a host IOKit/MMIO model. Leave the
+    # real GENI operations, mapping calls, open/close and panel sequencing in place.
+    host = work / 'provider-host'
+    host.mkdir()
+    for name in ('PaganiGeniTouchController.cpp', 'TouchDma.h'):
+        (host / name).write_bytes((inputs / name).read_bytes())
+    for name in ('Mapping.h', 'TouchDmaCache.h', 'Rpmh.h', 'IOKit/IOBufferMemoryDescriptor.h',
+                 'IOKit/IOMapper.h', 'IOKit/IOService.h', 'libkern/c++/OSData.h'):
+        header = host / name
+        header.parent.mkdir(exist_ok=True, parents=True)
+        header.touch()
+    controller = work / 'touch-controller'
+    subprocess.run(['/usr/bin/c++', '-std=c++17', *flags, '-I', host, '-I', inputs, '-I', device / 'package',
+                    inputs / 'Test/geni-controller.cpp', objects[-1], '-o', controller], env=env, check=True)
+    for case in ('clean', 'recovered', 'busy', 'reset', 'unmap'):
+        subprocess.run([controller, case], check=True)
 
 
 def check_wiring(dtb, device):
@@ -160,7 +177,9 @@ def check_wiring(dtb, device):
             raise ValueError(f'expected fixed {rail} voltage')
         voltage['PAGANI_TOUCH_' + rail.upper() + '_MV'] = uv // 1000
     smmu, = registers(handles[smmu_handle])
+    iova, aperture = wrapper.cells('qcom,iommu-geometry')
     touch_checks = {'PAGANI_TOUCH_SE': registers(se)[0][0], 'PAGANI_TOUCH_WRAPPER': registers(wrapper)[0][0],
+                    'PAGANI_TOUCH_IOVA_BASE': iova, 'PAGANI_TOUCH_IOVA_BYTES': aperture,
                     'PAGANI_TOUCH_SMMU': smmu[0], 'PAGANI_TOUCH_SMMU_SIZE': smmu[1], 'PAGANI_TOUCH_SMMU_SID': sid,
                     'PAGANI_TOUCH_HZ': touch.scalar('spi-max-frequency'), 'PAGANI_TOUCH_RESET': reset_pin,
                     'PAGANI_TOUCH_ATTN': irq_pin, 'PAGANI_TOUCH_RESET_MS': touch.scalar('synaptics,reset-active-ms'),
@@ -169,6 +188,9 @@ def check_wiring(dtb, device):
         f'_Static_assert({key} == {value}, "{key}");\n' for key, value in {**checks, **touch_checks}.items())
     subprocess.run(['/usr/bin/cc', '-std=c11', '-fsyntax-only', '-x', 'c', '-I', device / 'package', '-'],
                    input=code, text=True, check=True)
+    touch_checks['shared_engines'] = [
+        {'name': child.name, 'base': registers(child)[0][0]}
+        for child in wrapper.children if child.enabled() and 'reg' in child.properties]
     return checks, touch_checks
 
 
@@ -218,9 +240,9 @@ def main():
                    if p.get('IOProviderClass') == 'IOHIDInterface' and
                    {'DeviceUsagePage': 13, 'DeviceUsage': 4} in p.get('DeviceUsagePairs', []))
         check_reports(work, hid, device, inputs)
-        check_touch_transport(work, inputs)
+        check_touch_transport(work, inputs, device)
         touch_archive = work / 'libPaganiTouch.a'
-        touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'S3910Geni', 'S3910', 'GeniSpi')]
+        touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'PaganiGeniTouchController', 'S3910Geni', 'S3910', 'GeniSpi')]
         subprocess.run(['xcrun', 'ar', 'rcs', touch_archive, *touch_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         archive = work / 'libPaganiButtons.a'
         subprocess.run(['xcrun', 'ar', 'rcs', archive, obj], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
@@ -230,10 +252,11 @@ def main():
                       kernel_target=TRIPLE, authenticated_virtual_slots=len(slots),
                       buttons_class='PaganiButtons', base_instance_bytes=HID_BASE_BYTES, event_driver=keyboard['IOClass'],
                       buttons_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
-                      touch_class='PaganiTouch', touch_provider='PaganiTouchController',
+                      touch_class='PaganiTouch', touch_provider='PaganiGeniTouchController', mapper_nub='qup1-dma',
                       donor_touchscreen_match={'class': screen['IOClass'], 'manufacturer': screen['Manufacturer']},
                       touch_archive_sha256=hashlib.sha256(touch_archive.read_bytes()).hexdigest(),
                       touch_spi_model={'dma': True, 'touchcomm_versions': [1, 2]},
+                      dma_lifecycle_cases=['clean', 'recovered', 'busy', 'reset', 'unmap'],
                       touch_contacts=10, touch_report_bytes=62, buttons_report_bytes=2,
                       hardware_tested=False)
         if args.dtb:

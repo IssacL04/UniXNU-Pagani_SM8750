@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,66 @@
+@@ -34,6 +34,73 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -35,6 +35,13 @@
 +    "   },"
 +#endif
 +#if defined(XNU_PAGANI_TOUCH) && XNU_PAGANI_TOUCH
++    "   {"
++    "     'IOClass'         = PaganiGeniTouchController;"
++    "     'IOProviderClass' = IOMapper;"
++    "     'IOMatchCategory' = PaganiGeniTouchController;"
++    "     'IOParentMatch'   = { 'IOProviderClass' = IOPlatformDevice;"
++    "                           'IONameMatch' = 'qup1-dma'; };"
++    "   },"
 +    "   {"
 +    "     'IOClass'         = PaganiTouch;"
 +    "     'IOProviderClass' = PaganiTouchController;"

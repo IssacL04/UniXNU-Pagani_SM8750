@@ -32,7 +32,7 @@ for spec in ctx.component_specs:
     assert revision == spec['revision'], (spec['id'], revision, spec['revision'])
 assert all(m.path and m.path.is_dir() for m in modules.values() if m.kind != 'refer')
 assert len(patches.plan(ctx, modules)) == len(set(patches.plan(ctx, modules)))
-patches.prepare(ctx, modules)
+patches.prepare(ctx, modules, {**os.environ, **kernel.version_env(modules, ctx)})
 plan = kernel.archive_plan(ctx)
 assert any(kind == 'component' and entry['id'] == 'NativeUfs' for kind, entry in plan)
 assert ctx.config['XNU_SOURCE_MOCKFS'] is False
@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'sheng-smp=1' in ctx.board['payload']['kernel_args']
     assert 'pagani-peripheral-status=1' not in ctx.board['payload']['kernel_args']
     chosen = actual['/device-tree/chosen']
-    assert len(chosen['random-seed']) == 64
+    assert len(chosen['random-seed']) == 256 and any(chosen['random-seed'])
     assert struct.unpack('<Q', chosen['dram-base']) == (0x980000000,)
     assert struct.unpack('<Q', chosen['dram-size']) == (0x180000000,)
     assert struct.unpack('<Q', chosen['darwinboot-memory-size']) == (0x100000000,)

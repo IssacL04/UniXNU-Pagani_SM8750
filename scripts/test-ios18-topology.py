@@ -13,6 +13,7 @@ import tempfile
 
 from unixnu import cli, devicetree, feeds, kernel, payload
 from unixnu.config import Context
+from unixnu.profiles import resolve_path
 
 
 def preprocess(objdir, name, flags, env):
@@ -83,7 +84,20 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, famil
             service = entry(name)
             assert service['IOProviderClass'] == platform['IOClass'] and service['IOMatchCategory'] == name
     assert any(e['IOClass'] == 'PaganiTouch' for e in entries) == touch
+    assert any(e['IOClass'] == 'PaganiGeniTouchController' for e in entries) == touch
+    smmu = nodes['/device-tree/arm-io/apps-smmu']
+    domain = nodes['/device-tree/arm-io/qup1-dma']
+    assert struct.unpack('<QQ', domain['qcom,iommu-geometry']) == (0x40000000, 0x10000000)
+    assert domain['dma-coherent'] == smmu['dma-coherent'] == b''
+    handle, sid, mask = struct.unpack('<III', domain['iommus'])
+    assert handle and handle == struct.unpack('<I', smmu['phandle'])[0] and (sid, mask) == (0xa3, 0)
+    offset, length = struct.unpack('<QQ', smmu['reg'])
+    start, physical, span = struct.unpack('<QQQ', nodes['/device-tree/arm-io']['ranges'])
+    assert start <= offset and offset + length <= start + span and (physical + offset - start, length) == (0x15000000, 0x100000)
     if touch:
+        controller = entry('PaganiGeniTouchController')
+        assert controller['IOProviderClass'] == 'IOMapper' and controller['IOMatchCategory'] == controller['IOClass']
+        assert controller['IOParentMatch'] == {'IOProviderClass': 'IOPlatformDevice', 'IONameMatch': 'qup1-dma'}
         service = entry('PaganiTouch')
         assert service['IOProviderClass'] == 'PaganiTouchController' and service['IOMatchCategory'] == 'PaganiTouch'
     cpu = entry('ArmCpu')
@@ -196,7 +210,7 @@ def main():
         temp = Path(directory)
         dtb = temp / 'board.dtb'
         subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', ctx.soc.path / 'dts',
-                        '-o', dtb, device / 'dts/oneplus13t.dts'], check=True)
+                        '-o', dtb, resolve_path(ctx, ctx.board['device_tree']['source'])], check=True)
         nodes = decode(devicetree.generate(dtb, ctx.board, unique_chip_id='123456789abcdef', data=True, trust=True))
         psci = nodes['/device-tree/psci']
         assert psci['compatible'] == b'arm,psci-1.0\0' and psci['method'] == b'smc\0'
