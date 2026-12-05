@@ -2,6 +2,7 @@ darwin24-machine-build.patch
 arch:../../../patches/xnu/native-4k-bootstrap-capacity.patch
 pagani-bootstrap-window.patch
 pagani-pauth-features.patch
+pagani-cache-geometry.patch
 arch:../../../patches/xnu/native-arch-timer-frequency.patch
 pagani-verbose-console.patch
 pagani-iokit-personalities.patch

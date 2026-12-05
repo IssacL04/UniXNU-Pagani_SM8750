@@ -1,0 +1,310 @@
+--- a/osfmk/arm/cpuid_internal.h
++++ b/osfmk/arm/cpuid_internal.h
+@@ -40,7 +40,14 @@
+ 
+ uint32_t machine_read_midr(void);
+ uint32_t machine_read_clidr(void);
+-uint32_t machine_read_ccsidr(void);
++typedef struct {
++	uint32_t line_bytes;
++	uint32_t ways;
++	uint32_t sets;
++	uint32_t policy;
++} arm_cache_geometry_t;
++
++arm_cache_geometry_t machine_read_cache_geometry(void);
+ 
+ // CSSELR_EL1.Level bits position 0b1110.
+ typedef enum {
+--- a/osfmk/arm/machine_cpuid.c
++++ b/osfmk/arm/machine_cpuid.c
+@@ -52,13 +52,18 @@
+ 	return (uint32_t)clidr;
+ }
+ 
+-uint32_t
+-machine_read_ccsidr(void)
++arm_cache_geometry_t
++machine_read_cache_geometry(void)
+ {
+-	uint64_t ccsidr;
+-	__asm__ volatile ("mrs	%0, CCSIDR_EL1"  : "=r" (ccsidr));
+-
+-	return (uint32_t)ccsidr;
++	uint64_t id = __builtin_arm_rsr64("ID_AA64MMFR2_EL1");
++	uint64_t ccsidr = __builtin_arm_rsr64("CCSIDR_EL1");
++	bool extended = ((id >> 20) & 0xf) != 0;
++	return (arm_cache_geometry_t) {
++		.line_bytes = 16U << (ccsidr & 7),
++		.ways = 1 + ((ccsidr >> 3) & (extended ? 0x1fffff : 0x3ff)),
++		.sets = 1 + (extended ? ((ccsidr >> 32) & 0xffffff) : ((ccsidr >> 13) & 0x7fff)),
++		.policy = extended ? 0 : ((ccsidr >> 28) & 0xf),
++	};
+ }
+ 
+ void
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -59,20 +59,6 @@
+ } arm_cache_clidr_info_t;
+ 
+ 
+-typedef struct {
+-	uint32_t
+-	    LineSize:3, /* 2:0 - Number of words in cache line */
+-	    Assoc:10, /* 12:3 - Associativity of cache */
+-	    NumSets:15, /* 27:13 - Number of sets in cache */
+-	    c_type:4; /* 31:28 - Cache type */
+-} arm_cache_ccsidr_t;
+-
+-
+-typedef union {
+-	arm_cache_ccsidr_t bits;
+-	uint32_t           value;
+-} arm_cache_ccsidr_info_t;
+-
+ /* Statics */
+ 
+ static SECURITY_READ_ONLY_LATE(arm_cpu_info_t) cpuid_cpu_info;
+@@ -357,11 +343,18 @@
+ }
+ 
+ 
++static uint32_t
++cache_size_bytes(arm_cache_geometry_t geometry)
++{
++	uint64_t size = (uint64_t)geometry.line_bytes * geometry.sets * geometry.ways;
++	return size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
++}
++
+ void
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
+-	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++	arm_cache_geometry_t geometry;
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -390,11 +383,11 @@
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+-	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++	geometry = machine_read_cache_geometry();
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+-	switch (arm_cache_ccsidr_info.bits.c_type) {
++	switch (geometry.policy) {
+ 	case 0x1:
+ 		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
+ 		break;
+@@ -411,18 +404,18 @@
+ 		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
+ 	}
+ 
+-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++	cpuid_cache_info_p->c_linesz = geometry.line_bytes;
++	cpuid_cache_info_p->c_assoc = geometry.ways;
+ 
+ 	/* I cache size */
+-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_isize = cache_size_bytes(geometry);
+ 
+ 	/* D cache size */
+-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_dsize = cache_size_bytes(geometry);
+ 
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+-	    (arm_cache_clidr_info.bits.Ctype2 == 0x4) || (arm_cache_clidr_info.bits.Ctype2 == 0x2)) {
++	    (arm_cache_clidr_info.bits.Ctype2 >= 0x2 && arm_cache_clidr_info.bits.Ctype2 <= 0x4)) {
+ 		if (arm_cache_clidr_info.bits.Ctype3 == 0x4) {
+ 			/* Select L3 (LLC) if the SoC is new enough to have that.
+ 			 * This will be the second-level cache for the highest-performing ACC. */
+@@ -431,11 +424,11 @@
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-
+-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++		geometry = machine_read_cache_geometry();
++
++		cpuid_cache_info_p->c_linesz = geometry.line_bytes;
++		cpuid_cache_info_p->c_assoc = geometry.ways;
++		cpuid_cache_info_p->c_l2size = cache_size_bytes(geometry);
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
+@@ -453,7 +446,7 @@
+ 		 * TODO: Are there any special considerations for our unusual
+ 		 * cache geometries (3MB)?
+ 		 */
+-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++		vm_cache_geometry_colors = ((uint64_t)geometry.sets * geometry.line_bytes) / PAGE_SIZE;
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+@@ -464,11 +457,9 @@
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++		geometry = machine_read_cache_geometry();
+ 		/* I cache size */
+-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
++		cpuid_cache_info_p->c_isize = cache_size_bytes(geometry);
+ 	}
+ 
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -83,91 +83,56 @@
+ 	ARM64_STACK_EPILOG
+ 
+ /*
+- *	Obtains cache physical layout information required for way/set
+- *	data cache maintenance operations.
+- *
+- *	$0: Data cache level, starting from 0
+- *	$1: Output register for set increment
+- *	$2: Output register for last valid set
+- *	$3: Output register for way increment
+- */
+-.macro GET_CACHE_CONFIG
+-	lsl		$0, $0, #1
+-	msr		CSSELR_EL1, $0						// Select appropriate cache
+-	isb											// Synchronize context
+-
+-	mrs		$0, CCSIDR_EL1
+-	ubfx	$1, $0, #3, #10						// extract number of ways - 1
+-	mov		$2, $1
+-	add		$1, $1, #1							// calculate number of ways
+-
+-	mov		$0, #63
+-	and		$2, $2, $1
+-	cmp		$2, #0
+-	cinc	$0, $0, ne
+-	clz		$1, $1
+-	sub		$0, $0, $1
+-
+-	mov 	$1, #32								// calculate way increment
+-	sub		$3, $1, $0
+-	mov		$1, #1
+-	lsl		$3, $1, $3
+-
+-	mrs		$0, CCSIDR_EL1
+-	ubfx	$1, $0, #0, #3						// extract log2(line size) - 4
+-	add		$1, $1, #4							// calculate log2(line size)
+-	mov		$2, #1
+-	lsl		$1, $2, $1							// calculate set increment
+-
+-	ubfx	$2, $0, #13, #15					// extract number of sets - 1
+-	add		$2, $2, #1							// calculate number of sets
+-	mul		$2, $1, $2							// calculate last valid set
+-.endmacro
+-
+-/*
+- * Returns the cache configuration for the specified level
+- *	$0: Output register
+- *	$1: Cache level register
+- *	$2: Scratch register
+- */
+-.macro CACHE_AT_LEVEL
+-	mrs		$0, CLIDR_EL1
+-	add		$2, $1, $1, lsl #1
+-	lsr		$0, $0, $2
+-	and		$0, $0, #7					// extract cache type
+-.endmacro
+-
+-/*
+- * Perform set/way maintenance to the desired cache level
+- *	$0: 'dc' set/way variant, e.g. csw or cisw
+- *	x0: maximum cache level, 0-based, inclusive
++ * Clean or invalidate each implemented set and way up to the level count
++ * in x0. CLIDR.LoC and LoUIS are counts, CSSELR levels start at zero.
+  */
+ .macro DCACHE_SET_WAY
+ 	dmb		sy
++	mrs		x7, CLIDR_EL1
++	mrs		x8, ID_AA64MMFR2_EL1
++	ubfx	x8, x8, #20, #4				// FEAT_CCIDX
+ 	mov		x1, #0
+ 1:
+-	CACHE_AT_LEVEL x2, x1, x3
+-	cbz		x2, 5f			// No cache at this level, all higher levels may be skipped
+-	cmp		x2, #2
+-	b.lt		4f			// No data cache at this level, skip to next level
+-	mov		x2, x1
+-	GET_CACHE_CONFIG x2, x9, x10, x11
+-	lsl		x2, x1, #1		// level field for cisw/csw, bits 1:3
++	cmp		x1, x0
++	b.hs	6f
++	lsl		x2, x1, #1						// CSSELR level, data/unified
++	add		x3, x2, x1
++	lsr		x3, x7, x3
++	ands	x3, x3, #7						// CLIDR.Ctype<n>
++	b.eq	6f
++	cmp		x3, #2
++	b.lo	5f								// instruction-only level
++	msr		CSSELR_EL1, x2
++	isb
++	mrs		x3, CCSIDR_EL1
++	and		w9, w3, #7
++	add		w9, w9, #4						// set field shift
++	cbz		x8, 2f
++	ubfx	x4, x3, #3, #21					// last way
++	ubfx	x5, x3, #32, #24				// last set
++	b		3f
+ 2:
++	ubfx	x4, x3, #3, #10
++	ubfx	x5, x3, #13, #15
+ 3:
+-	dc		$0, x2			// clean dcache line by way/set
+-	add		x2, x2, x9		// increment set index
+-	tst		x2, x10			// look for overflow
+-	b.eq		3b
+-	bic		x2, x2, x10		// clear set overflow
+-	adds		w2, w2, w11		// increment way
+-	b.cc		2b			// loop
+-	dsb		sy			// ensure completion of prior level maintenance
++	clz		w10, w4							// way field is left-aligned in bits [31:0]
+ 4:
++	lsl		w11, w4, w10
++	orr		w11, w11, w2
++	mov		w6, w5
++7:
++	lsl		w3, w6, w9
++	orr		w3, w3, w11
++	dc		$0, x3
++	subs	w6, w6, #1
++	b.pl	7b
++	subs	w4, w4, #1
++	b.pl	4b
++	dsb		sy								// finish this level before touching the next
++5:
+ 	add		x1, x1, #1
+-	cmp		x1, x0
+-	b.ls		1b			// next level
+-5:
++	b		1b
++6:
+ 	ret
+ .endmacro
+ 
+@@ -389,7 +354,7 @@
+ 	.globl EXT(Flush_Dcache)
+ LEXT(Flush_Dcache)
+ 	ARM64_PROLOG
+-	mov x0, #6 // Maximum allowable caching level (0-based)
++	mov x0, #7 // All seven architectural cache levels
+ 	DCACHE_SET_WAY cisw 
+ 
+ /*
