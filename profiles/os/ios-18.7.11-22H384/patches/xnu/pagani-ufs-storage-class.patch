@@ -1,0 +1,64 @@
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -4267,6 +4267,51 @@
+ OSKext::lookupKextWithIdentifier(OSString * kextIdentifier)
+ {
+ 	return OSKext::lookupKextWithIdentifier(kextIdentifier->getCStringNoCopy());
++}
++
++// NativeUfs is built into the kernel. Its public block-device parent belongs
++// to the selected fileset kext and is available only after that kext starts.
++extern "C" const OSMetaClass *
++pagani_ufs_register_block_class(unsigned parentSize, const OSMetaClass *(*construct)(const OSMetaClass *))
++{
++	static const OSMetaClass *registered;
++	static bool constructed, loading;
++	IORecursiveLockLock(sKextLock);
++	if (!constructed && !loading) {
++		loading = true;
++		const char *bundle = "com.apple.iokit.IOStorageFamily";
++		OSReturn rc = OSKext::loadKextWithIdentifier(bundle, false, false, kOSKextExcludeNone, kOSKextExcludeNone);
++		if (rc == kOSReturnSuccess) {
++			auto family = OSKext::lookupKextWithIdentifier(bundle);
++			auto parentName = OSSymbol::withCStringNoCopy("IOBlockStorageDevice");
++			auto childName = OSSymbol::withCStringNoCopy("NativeUfsBlock");
++			const OSMetaClass *parent = OSMetaClass::copyMetaClassWithName(parentName.get());
++			if (parent && family && childName && parent->getKext() == family.get() &&
++			    parent->getSuperClass() == IOService::metaClass && parent->getClassSize() == parentSize &&
++			    !OSMetaClass::getMetaClassWithName(childName.get())) {
++				// Use the same lock order and class transaction as OSRuntimeInitializeCPP.
++				void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
++				if (handle) {
++					constructed = true;
++					const OSMetaClass *child = construct(parent);
++					rc = OSMetaClass::postModLoad(handle);
++					if (rc == kOSReturnSuccess && child && child->getSuperClass() == parent &&
++					    OSMetaClass::getMetaClassWithName(childName.get()) == child) {
++						registered = child;
++					}
++					// Static child metadata can refer to the parent even on a partial
++					// registration failure. Keep its unload reference for this boot.
++				}
++			}
++			if (parent && !constructed) {
++				parent->releaseMetaClass();
++			}
++		}
++		loading = false;
++	}
++	const OSMetaClass *result = registered;
++	IORecursiveLockUnlock(sKextLock);
++	return result;
+ }
+ 
+ /*********************************************************************
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -788,6 +788,7 @@
+ 	    kKModCapacityIncrement, Z_WAITOK_ZERO, VM_KERN_MEMORY_OSKEXT);
+ 	if (!sStalled->classes) {
+ 		kfree_type(StalledData, sStalled);
++		IOLockUnlock(sStalledClassesLock);
+ 		return NULL;
+ 	}
+ 	OSMETA_ACCUMSIZE((kKModCapacityIncrement * sizeof(OSMetaClass *)) +

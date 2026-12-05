@@ -114,6 +114,25 @@ def build_family(work, source, headers):
                        cwd=record['directory'], check=True)
         check_object(obj.read_bytes(), obj.name)
         objects.append(obj)
+    # Keep the public methods and their compiler-generated arm64e ABI. Only
+    # the donor kext owns and registers this abstract class in the collection.
+    original = (source / (BASE + '.cpp')).read_text()
+    registration = 'OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)'
+    if original.count(registration) != 1:
+        raise ValueError('unexpected block device registration in pinned public source')
+    local = work / 'PaganiBlockStorageMethods.cpp'
+    local.write_text(original.replace(registration, """
+extern "C" const OSMetaClass *pagani_ufs_storage_parent();
+IOBlockStorageDevice::IOBlockStorageDevice(const OSMetaClass *meta) : IOService(meta) {}
+IOBlockStorageDevice::~IOBlockStorageDevice() {}
+const OSMetaClass *IOBlockStorageDevice::getMetaClass() const { return pagani_ufs_storage_parent(); }
+OSDefineOperatorMethods(IOBlockStorageDevice)
+"""))
+    methods = local.with_suffix('.o')
+    cmd = compile_command(record, local, methods)
+    subprocess.run([*cmd, '-include', layout, '-I', headers / 'include', '-I', source, '-DTARGET_OS_OSX=0',
+                    f'-ffile-prefix-map={work}=storage-generated'], cwd=record['directory'], check=True)
+    check_object(methods.read_bytes(), methods.name)
     archive = work / 'libIOStorageFamily.a'
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], env=dict(os.environ, ZERO_AR_DATE='1'), check=True)
     members = subprocess.check_output(['xcrun', 'ar', 't', archive], text=True).splitlines()
@@ -124,7 +143,7 @@ def build_family(work, source, headers):
     return archive, members
 
 
-def qualify(ufs, obj, donor):
+def qualify(ufs, obj, methods, donor):
     slots = object_slots(obj, '__ZTV20IOBlockStorageDevice')
     signatures = [s for _, s in slots]
     imports = subprocess.check_output(['xcrun', 'nm', '-ju', ufs], text=True).splitlines()
@@ -138,9 +157,18 @@ def qualify(ufs, obj, donor):
         raise ValueError('expected 190 authenticated slots in the public storage class')
     if [s for _, s in object_slots(ufs, '__ZTV14NativeUfsBlock')][:len(slots)] != signatures:
         raise ValueError('NativeUfsBlock authentication differs from its public base class')
+    if object_slots(methods, '__ZTV20IOBlockStorageDevice') != slots:
+        raise ValueError('public method names or pointer authentication changed in the linked base')
+    private_names = set(subprocess.check_output(['xcrun', 'nm', '-jgU', methods], text=True).splitlines())
+    if base_imports - private_names or '__ZN20IOBlockStorageDevice10gMetaClassE' in private_names:
+        raise ValueError('the root ABI must resolve its imports without defining the donor metaclass')
+    if '_pagani_ufs_register_block_class' not in imports or '_pagani_ufs_storage_parent' not in subprocess.check_output(
+            ['xcrun', 'nm', '-ju', methods], text=True).splitlines():
+        raise ValueError('missing dynamic registration against the fileset family')
     getter, = [i for i, (name, _) in enumerate(slots) if name == '__ZNK20IOBlockStorageDevice12getMetaClassEv']
     match_donor(donor, signatures, getter, FAMILY, BASE, instance_bytes=BASE_BYTES)
-    return dict(driver_object_sha256=hashlib.sha256(ufs.read_bytes()).hexdigest(),
+    return dict(linked_base_sha256=hashlib.sha256(methods.read_bytes()).hexdigest(),
+                storage_class_owner=FAMILY, driver_object_sha256=hashlib.sha256(ufs.read_bytes()).hexdigest(),
                 base_object_sha256=hashlib.sha256(obj.read_bytes()).hexdigest(),
                 public_base_imports=sorted(base_imports), base_instance_bytes=BASE_BYTES,
                 **donor_storage(donor, base_imports),
@@ -169,13 +197,14 @@ def main():
         work = Path(folder)
         archive, members = build_family(work, source, headers)
         obj = work / (BASE + '.o')
-        result = qualify(build / 'NativeUfs.o', obj, donor)
+        methods = work / 'PaganiBlockStorageMethods.o'
+        result = qualify(build / 'NativeUfs.o', obj, methods, donor)
         result.update(source_revision=REVISION, kernelcache_sha256=digest, kernel_target=TRIPLE,
                       source_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
                       source_archive_members=members, hardware_tested=False)
         report = work / 'storage-abi.json'
         report.write_text(json.dumps(result, indent=2) + '\n')
-        for path in (obj, archive, report):
+        for path in (obj, archive, methods, report):
             path.replace(build / path.name)
     print(f'PASS: {len(members)} storage objects, {result["authenticated_virtual_slots"]} authenticated slots')
 

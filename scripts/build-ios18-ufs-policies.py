@@ -69,9 +69,19 @@ def package(work, archive):
     objects = [work / name for name in ('policy_data.o', 'policy_index.o')]
     for obj in objects:
         check_object(obj.read_bytes(), obj.name)
+    methods = archive.parent / 'PaganiBlockStorageMethods.o'
+    abi = json.loads((archive.parent / 'storage-abi.json').read_text())
+    if (abi['storage_class_owner'] != 'com.apple.iokit.IOStorageFamily' or
+            hashlib.sha256(methods.read_bytes()).hexdigest() != abi['linked_base_sha256'] or
+            hashlib.sha256((archive.parent / 'NativeUfs.o').read_bytes()).hexdigest() != abi['driver_object_sha256']):
+        raise ValueError('compiled storage objects differ from the qualified donor ABI')
+    objects.append(methods)
     candidate = work / archive.name
     shutil.copyfile(archive.with_name('libNativeUfs.a'), candidate)
     subprocess.run(['xcrun', 'ar', 'rcs', candidate, *objects], check=True)
+    packed = subprocess.check_output(['xcrun', 'ar', 'p', candidate, 'NativeUfs.o'])
+    if hashlib.sha256(packed).hexdigest() != abi['driver_object_sha256']:
+        raise ValueError('packaged UFS driver differs from the qualified object')
     candidate.replace(archive)
     print(f'{archive}: both donor policies verified, {sum(lengths.values())} signed bytes')
 
@@ -84,6 +94,8 @@ if __name__ == '__main__':
         raise SystemExit(0)
     if TRIPLE != 'arm64e-apple-ios18.0' or os.environ.get('UNIXNU_IPSW_BUILD') != '22H384':
         parser.error('select the 22H384 kernel and donor profile')
+    if os.environ.get('XNU_NATIVE_UFS_FAMILY_ARCHIVE'):
+        parser.error('22H384 uses the fileset storage family. Reapply oneplus13t_ios18_defconfig to remove the native family archive.')
     archive = BUILD / 'native-ufs/libPaganiUfsRoot.a'
     with (BUILD / 'verified-root.lock').open('a') as lock, tempfile.TemporaryDirectory(dir=archive.parent) as tmp:
         fcntl.flock(lock, fcntl.LOCK_SH)
