@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,45 @@
+@@ -34,6 +34,59 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -41,6 +41,20 @@
 +    "     'IONameMatch'     = 'oneplus,pkx110';"
 +    "     'IOMatchCategory' = NativeUfsRoot;"
 +    "     'IOProbeScore'    = 500:32;"
++    "   },"
++#endif
++#if defined(XNU_NATIVE_UFS_FAMILY) && XNU_NATIVE_UFS_FAMILY
++    "   {"
++    "     'IOClass'         = IOBlockStorageDriver;"
++    "     'IOProviderClass' = IOBlockStorageDevice;"
++    "     'IOPropertyMatch' = { 'device-type' = Generic; };"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOMediaBSDClient;"
++    "     'IOProviderClass' = IOMedia;"
++    "     'IOMatchCategory' = IOMediaBSDClient;"
++    "     'IOProbeScore'    = 30000:32;"
++    "     'IOResourceMatch' = IOBSD;"
 +    "   },"
 +#endif
      "   {"

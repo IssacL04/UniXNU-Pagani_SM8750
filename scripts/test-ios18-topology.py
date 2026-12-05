@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import runpy
 import struct
@@ -27,14 +28,48 @@ def preprocess(objdir, name, flags, env):
                                    stderr=subprocess.DEVNULL)
 
 
-def check_personalities(temp, objdir, nodes, ufs, battery, buttons):
+def catalogue_entries(table):
+    # The built-in catalogue uses OSUnserialize's ASCII dictionaries and sized integers.
+    tokens = iter(re.findall(r"'[^']*'|[^\s(){}=;,]+|[(){}=;,]", table))
+
+    def dictionary():
+        result = {}
+        for key in tokens:
+            if key == '}':
+                return result
+            key = key.strip("'")
+            assert key not in result and next(tokens) == '='
+            value = next(tokens)
+            if value == '{':
+                value = dictionary()
+            elif re.fullmatch(r'\d+:\d+', value):
+                value = int(value.split(':')[0])
+            else:
+                value = value.strip("'")
+            result[key] = value
+            assert next(tokens) == ';'
+        raise ValueError('unterminated catalogue dictionary')
+
+    entries = []
+    assert next(tokens) == '('
+    while True:
+        assert next(tokens) == '{'
+        entries.append(dictionary())
+        separator = next(tokens)
+        if separator == ')':
+            break
+        assert separator == ','
+    assert next(tokens, None) is None
+    return entries
+
+
+def check_personalities(temp, objdir, nodes, ufs, battery, buttons, family_plist):
     obj = objdir.parents[1] / 'iokit/DEVELOPMENT/KernelConfigTables.cpo'
     section = temp / 'personalities'
     subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__cstring={section}', obj, temp / 'table.o'],
                    check=True)
     table, = (s.decode() for s in section.read_bytes().split(b'\0') if b'IOPanicPlatform' in s)
-    entries = [dict(re.findall(r"'(\w+)'\s*=\s*'?([^';]+)'?;", body))
-               for body in re.findall(r'\{([^{}]+)\}', table)]
+    entries = catalogue_entries(table)
     def entry(name):
         found, = (e for e in entries if e['IOClass'] == name)
         return found
@@ -56,9 +91,14 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons):
         storage = entry('NativeUfs')
         assert storage['IOProviderClass'] == 'IOPlatformExpertDevice' and storage['IONameMatch'].encode() in root
         assert storage['IOMatchCategory'] == 'NativeUfsRoot'
+    published = plistlib.loads(family_plist.read_bytes())['IOKitPersonalities'] if family_plist else {}
+    for name in ('IOBlockStorageDriver', 'IOMediaBSDClient'):
+        assert any(e['IOClass'] == name for e in entries) == bool(family_plist)
+        if family_plist:
+            assert entry(name) == published[name], name
     print(f'PASS: compiled IOKit table matches the board and eight CPU nodes, '
           f'battery {"enabled" if battery else "off"}, buttons {"enabled" if buttons else "off"}, '
-          f'UFS root {"enabled" if ufs else "off"}')
+          f'UFS root {"enabled" if ufs else "off"}, native storage personalities {2 if family_plist else 0}')
 
 
 def check_timer(temp, objdir, env, nodes):
@@ -159,8 +199,10 @@ def main():
         args = payload.check_args(ctx.board['payload']['kernel_args']).split()
         assert [arg for arg in args if arg.split('=')[0] == 'pagani-halt'] == ['pagani-halt=1']
         flags = {**os.environ, **kernel.xnu_env(ctx)}
-        check_personalities(temp, objdir, nodes, flags.get('XNU_NATIVE_UFS') == '1',
-                            flags.get('XNU_PAGANI_BATTERY') == '1', flags.get('XNU_PAGANI_BUTTONS') == '1')
+        ufs = flags.get('XNU_NATIVE_UFS') == '1'
+        family_plist = ctx.tree / 'refer/IOStorageFamily/Info.plist' if ufs and flags.get('XNU_NATIVE_UFS_FAMILY_ARCHIVE') else None
+        check_personalities(temp, objdir, nodes, ufs, flags.get('XNU_PAGANI_BATTERY') == '1',
+                            flags.get('XNU_PAGANI_BUTTONS') == '1', family_plist)
         check_timer(temp, objdir, env, nodes)
         check_registration(temp, ctx.tree, compiled)
         ids = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['reg'])[0] for i in range(8)]

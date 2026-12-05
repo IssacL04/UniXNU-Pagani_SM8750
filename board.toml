@@ -192,6 +192,7 @@ trust_cache_sha256 = ["213bbb68da430b845e87b12e40c9e3c3d9ac73cfc23e8e3fc561a8680
 
 [os_overrides."ios-18.7.11-22H384".payload.adt]
 ipad_identity = false
+dram_from_loader = true
 chip_id = "0x8020"
 root_match_volume_uuid = "D38FFE6A-C933-4C2C-BDE0-CCCDC3889156"
 
