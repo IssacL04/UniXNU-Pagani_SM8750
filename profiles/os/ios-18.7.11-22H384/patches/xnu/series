@@ -7,6 +7,7 @@ pagani-cache-geometry.patch
 arch:../../../patches/xnu/native-arch-timer-frequency.patch
 pagani-verbose-console.patch
 pagani-gop-mapping.patch
+pagani-shared-region-pages.patch
 pagani-iokit-personalities.patch
 pagani-ufs-storage-class.patch
 soc:patches/xnu/sm8750-smp-darwin24.patch

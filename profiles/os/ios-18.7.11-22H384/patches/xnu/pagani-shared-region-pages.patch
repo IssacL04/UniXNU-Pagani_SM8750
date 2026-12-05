@@ -1,0 +1,14 @@
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -2941,6 +2941,11 @@
+ 		printf("vm_shared_region_slide_sanity_check_v5: s_info->page_size != PAGE_SIZE_FOR_SR_SL 0x%llx != 0x%llx\n", (uint64_t)s_info->page_size, (uint64_t)PAGE_SIZE_FOR_SR_SLIDE_16KB);
+ 		return KERN_FAILURE;
+ 	}
++	/* The pager copies a complete slide granule into a single VM page. */
++	if (s_info->page_size > PAGE_SIZE) {
++		printf("%s: slide granule exceeds VM page size\n", __func__);
++		return KERN_FAILURE;
++	}
+ 
+ 	uint32_t page_starts_count = s_info->page_starts_count;
+ 	mach_vm_size_t num_trailing_entries = page_starts_count;

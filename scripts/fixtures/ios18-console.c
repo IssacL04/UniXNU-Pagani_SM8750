@@ -46,12 +46,14 @@ typedef int lck_ticket_t;
 #define Z_WAITOK 1
 static void *kalloc_data(size_t size, int flags) { assert(flags == Z_WAITOK); ++allocations; return malloc(size); }
 #define kfree_data(ptr, size) free(ptr)
-#define round_page(n) (((n) + 4095ul) & ~4095ul)
-#define trunc_page(n) ((n) & ~4095ul)
-#define TEST_PAGE_SIZE_4K 1
+static int PAGE_SHIFT_CONST;
+#include "vm-geometry.inc"
+#define round_page(n) (((n) + PAGE_MASK) & ~(uintptr_t)PAGE_MASK)
+#define trunc_page(n) ((n) & ~(uintptr_t)PAGE_MASK)
+#define round_page_64 round_page
+#define trunc_page_64 trunc_page
 #define VM_MAP_NULL NULL
 static void *kernel_map;
-#define pmap_remove(...) abort()
 #define kprintf(...) ((void)0)
 
 // Supply early VM storage and TLB synchronization. XNU owns the reservation,
@@ -67,15 +69,16 @@ static pt_entry_t *pmap_pte(void *pmap, uintptr_t va) {
     assert(va >= map_base && (va - map_base) / 4096 < page_count && !(va & 4095));
     return &page_table[(va - map_base) / 4096];
 }
-#define PAGE_SIZE 4096
-#define PAGE_MASK (PAGE_SIZE - 1)
 #define kernel_pmap NULL
 #define PT_ENTRY_NULL NULL
 #define pa_to_pte(pa) (pa)
 #define pte_increment_pa(pte) ((pte) += PAGE_SIZE)
 #define ARM_PTE_IS_COMPRESSED(pte, ptr) (false)
-#define write_pte_strong(ptr, value) (*(ptr) = (value))
 #define panic(...) abort()
+#define __unreachable_ok_push
+#define __unreachable_ok_pop
+#define FLUSH_PTE_STRONG() ((void)0)
+#include "pte-write.inc"
 #define VM_PROT_WRITE 2
 #define VM_PROT_DEFAULT 3
 enum { KMA_NOFAIL = 1, KMA_PAGEABLE = 2, KMA_DATA = 4, KMA_PERMANENT = 8, VM_KERN_MEMORY_IOKIT = 9 };
@@ -83,6 +86,12 @@ static void *io_submap;
 static uintptr_t late_va, late_pa;
 static size_t late_size;
 static unsigned late_allocations, late_frees;
+static unsigned removals;
+static void pmap_remove(void *pmap, uintptr_t first, uintptr_t end) {
+    assert(!pmap && kernel_map && removals < 2);
+    assert(first == (removals ? late_va : map_base) && end == first + late_size);
+    ++removals;
+}
 static void kmem_alloc(void *map, uintptr_t *addr, size_t size, unsigned flags, unsigned tag) {
     assert(kernel_map && map == kernel_map && flags == (KMA_NOFAIL | KMA_PAGEABLE | KMA_DATA));
     assert(tag == VM_KERN_MEMORY_IOKIT && size == late_size && !late_allocations);
@@ -112,15 +121,18 @@ static void check_mapping(uintptr_t fb_pa) {
     const uint64_t framebuffer_attrs = privileged_rw_nx | (2 << 8) | (1 << 2);
     const uint64_t device_attrs = privileged_rw_nx | (3 << 2);
     // An adjacent peripheral must neither inherit the GOP memory type nor replace its last page.
-    assert(ml_io_map(0x406004, PAGE_SIZE) == map_base + mapped + 4);
-    assert(ml_io_map(0x408000, PAGE_SIZE) == map_base + mapped + 2 * PAGE_SIZE);
-    for (size_t offset = 0; offset < mapped; offset += PAGE_SIZE) {
-        assert(page_table[offset / PAGE_SIZE] == ((trunc_page(fb_pa) + offset) | framebuffer_attrs));
+    uintptr_t mmio = 0x406004, next = 0x410000;
+    size_t device_bytes = round_page((mmio & PAGE_MASK) + PAGE_SIZE);
+    assert(ml_io_map(mmio, PAGE_SIZE) == map_base + mapped + (mmio & PAGE_MASK));
+    assert(ml_io_map(next, PAGE_SIZE) == map_base + mapped + device_bytes);
+    for (size_t offset = 0; offset < mapped; offset += ARM_PGBYTES) {
+        assert(page_table[offset / ARM_PGBYTES] == ((trunc_page(fb_pa) + offset) | framebuffer_attrs));
     }
-    assert(page_table[mapped / PAGE_SIZE] == (0x406000 | device_attrs));
-    assert(page_table[mapped / PAGE_SIZE + 1] == (0x407000 | device_attrs));
-    assert(page_table[mapped / PAGE_SIZE + 2] == (0x408000 | device_attrs));
-    assert(page_table[mapped / PAGE_SIZE + 3] == 0);
+    for (size_t offset = 0; offset < device_bytes + PAGE_SIZE; offset += ARM_PGBYTES) {
+        uintptr_t pa = offset < device_bytes ? trunc_page(mmio) + offset : next + offset - device_bytes;
+        assert(page_table[(mapped + offset) / ARM_PGBYTES] == (pa | device_attrs));
+    }
+    assert(page_table[(mapped + device_bytes + PAGE_SIZE) / ARM_PGBYTES] == 0);
 }
 
 static void video_scroll_up(void *start, void *end, void *dest) {
@@ -214,7 +226,10 @@ static void check_progress(bool early, unsigned stride) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 7);
+    assert(argc == 9);
+    struct { uint64_t memSize; } boot = { strtoull(argv[7], NULL, 0) }, *args = &boot;
+#include "arm-init-page.inc"
+    assert(PAGE_SIZE == atoi(argv[8]) && ARM_PGBYTES == 4096);
     command_line = argv[1];
     bool display = atoi(argv[2]), serial = atoi(argv[3]);
     serial_console = serial;
@@ -225,9 +240,10 @@ int main(int argc, char **argv) {
     uintptr_t fb_pa = FB_BASE + offset;
     size_t buffer_size = round_page(frame_bytes + offset) + 5 * PAGE_SIZE;
     void *storage = aligned_alloc(PAGE_SIZE, buffer_size);
-    page_count = buffer_size / PAGE_SIZE;
-    page_table = calloc(page_count, sizeof(*page_table));
+    page_count = buffer_size / ARM_PGBYTES;
+    page_table = aligned_alloc(32, round_page(page_count * sizeof(*page_table)));
     assert(storage && page_table);
+    memset(page_table, 0, page_count * sizeof(*page_table));
     memset(storage, 0x59, buffer_size);
     map_base = virtual_space_start = (uintptr_t)storage + PAGE_SIZE;
     fb = (uint32_t *)(map_base + offset);
@@ -294,6 +310,7 @@ int main(int argc, char **argv) {
         replacement.v_baseAddr = (uintptr_t)fb;
         initialize_screen(&replacement, kPEBaseAddressChange);
         assert(late_frees == 1 && !lastVideoMapSize && vinfo.v_baseaddr == (uintptr_t)fb);
+        assert(removals == (TEST_PAGE_SIZE_4K ? 0 : 2));
         free(backing);
         for (unsigned y = 0; y < HEIGHT; ++y)
             for (unsigned x = WIDTH; x < stride; ++x) assert(fb[(size_t)y * stride + x] == 0x59595959);

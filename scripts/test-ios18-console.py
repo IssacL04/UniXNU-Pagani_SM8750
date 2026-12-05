@@ -33,7 +33,9 @@ def run(tree, uefi):
     args = (xnu / 'pexpert/gen/bootargs.c').read_text()
     scripts = Path(__file__).resolve().parent
     board = tomllib.loads((scripts.parent / 'board.toml').read_text())
-    cmdline = board['os_overrides']['ios-18.7.11-22H384']['payload']['kernel_args']
+    payload = board['os_overrides']['ios-18.7.11-22H384']['payload']
+    cmdline = payload['kernel_args']
+    window = int((board['payload']['adt'] | payload['adt'])['owned_memory_size'], 0)
     pkg = uefi / Path(board['firmware']['dsc']).parent
     platform = (uefi / board['firmware']['dsc']).read_text()
     width, height, depth = (int(re.search(r'PcdFrameBuffer' + field + r'\|(\d+)', platform)[1])
@@ -90,8 +92,17 @@ def run(tree, uefi):
                  'CACHE_ATTRINDX_(?:WRITECOMB|DISABLE|POSTED|POSTED_REORDERED|POSTED_COMBINED_REORDERED)|'
                  r'PMAP_MAP_BD_\w+|VM_WIMG_(?:IO|WCOMB)|VM_MEM_(?:COHERENT|NOT_CACHEABLE|GUARDED)|'
                  'MAIR_(?:DISABLE|WRITECOMB)|ARM64_BOARD_CONFIG_BCM2837')
-        constants = re.findall(r'^#define (?:' + names + r')\b.*', macros.read_text(), re.M)
+        definitions = macros.read_text()
+        constants = re.findall(r'^#define (?:' + names + r')\b.*', definitions, re.M)
         (work / 'pte-flags.inc').write_text('\n'.join(constants) + '\n')
+        geometry = ('PAGE_(?:SHIFT|SIZE|MASK|MAX_SHIFT|RATIO)|ARM_PG(?:SHIFT|BYTES)|TEST_PAGE_(?:SIZE_4K|RATIO_4)|'
+                    'ARM_PTE_(?:EMPTY|COMPRESSED_MASK)')
+        (work / 'vm-geometry.inc').write_text('\n'.join(re.findall(
+            r'^#define (?:' + geometry + r')\b.*', definitions, re.M)) + '\n')
+        arm_init = (xnu / 'osfmk/arm/arm_init.c').read_text()
+        (work / 'arm-init-page.inc').write_text(between(arm_init, 'if (args->memSize >', '/* 32-bit apps'))
+        (work / 'pte-write.inc').write_text('\n'.join('static void\n' + function(pmap, name)
+                                                     for name in ('write_pte_fast', 'write_pte_strong')))
         (work / 'xnu-console.inc').write_text(front + control)
         (work / 'xnu-boot.inc').write_text(scanner + '\nvoid\n' + function(pe, 'PE_create_console') +
                                            '\nvoid\n' + function(pe_gen, 'PE_init_printf'))
@@ -108,8 +119,12 @@ def run(tree, uefi):
             cases = [(' '.join(cmdline), 1, 0, 1), ('serial=0', 1, 0, 0), ('-verbose', 1, 0, 0),
                      ('-v', 0, 0, 0), ('-v', 1, 1, 0)]
             for line, display, serial, early in cases:
-                for offset in ((0, 4, 4092) if early else (0,)):
-                    subprocess.run([binary, line, *map(str, (display, serial, stride, early, offset))], check=True)
+                for memory, page in ((window, 16384), (1 << 30, 4096)):
+                    for offset in (sorted({0, 4, 4092, page - 4}) if early else (0,)):
+                        subprocess.run([binary, line, *map(str, (display, serial, stride, early, offset,
+                                                                  memory, page))], check=True)
+    print(f'PASS: {window >> 20} MiB board window selects 16 KiB VM pages over four 4 KiB PTEs; '
+          'the 1 GiB control selects one 4 KiB PTE per VM page')
     print('PASS: Darwin 24 maps every GOP page as privileged, non-executable, outer-shareable Normal NC; '
           'the next MMIO mapping is disjoint and uses Device memory, including for unaligned GOP bases')
     print('PASS: post-VM physical framebuffer replacement and driver-supplied VA handoff release the exact allocation')

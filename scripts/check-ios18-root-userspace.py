@@ -151,6 +151,57 @@ def check_program(data, kind, trusted):
     return check_signature(data, offset, size, trusted, 12)
 
 
+def cache_mappings(data, signed_end, region, expected_base):
+    table, count = struct.unpack_from('<II', data, 312)
+    entry = struct.Struct('<6Q2I')  # dyld_cache_mapping_and_slide_info
+    if not count or table < 320 or table + count * entry.size > signed_end:
+        raise ValueError('invalid signed cache mapping table')
+    mappings = []
+    for addr, size, fileoff, slideoff, slidesize, flags, maxprot, prot in entry.iter_unpack(
+            data[table:table + count * entry.size]):
+        if (not size or (addr | size | fileoff) % 16384 or fileoff + size > signed_end
+                or addr < region[0] or addr + size > region[1] or prot & ~maxprot):
+            raise ValueError(f'invalid 22H384 cache mapping at {addr:#x}')
+        mapping = dict(address=addr, bytes=size, file_offset=fileoff)
+        mappings.append(mapping)
+        if not slidesize and not slideoff:
+            continue
+        if not slideoff or slidesize < 24 or slideoff + slidesize > signed_end:
+            raise ValueError('invalid signed slide info extent')
+        version, page, pages, base = struct.unpack_from('<III4xQ', data, slideoff)
+        if (version != 5 or page != 16384 or pages * page != size or base != region[0]
+                or 24 + pages * 2 > slidesize):
+            raise ValueError('unexpected 22H384 slide info geometry')
+        counts = [0, 0, 0]  # plain, authenticated instruction, authenticated data
+        addr_div = 0
+        starts = struct.iter_unpack('<H', data[slideoff + 24:slideoff + 24 + pages * 2])
+        for i, (offset,) in enumerate(starts):
+            if offset == 0xffff:
+                continue
+            start = fileoff + i * page
+            while True:
+                if offset % 8 or offset > page - 8:
+                    raise ValueError(f'fixup outside its signed slide page at {addr + i * page:#x}')
+                word, = struct.unpack_from('<Q', data, start + offset)
+                if word >> 63:
+                    if not flags & 1:
+                        raise ValueError('authenticated fixup in a mapping without the auth flag')
+                    counts[1 + ((word >> 51) & 1)] += 1
+                    addr_div += (word >> 50) & 1
+                else:
+                    counts[0] += 1
+                delta = (word >> 52) & 0x7ff
+                if not delta:
+                    break
+                offset += delta * 8
+        mapping['slide'] = dict(version=version, page_bytes=page, pages=pages,
+                                plain=counts[0], instruction_auth=counts[1], data_auth=counts[2],
+                                address_diverse=addr_div)
+    if mappings[0]['address'] != expected_base or mappings[0]['file_offset'] != 0:
+        raise ValueError('cache mapping disagrees with the signed subcache address')
+    return mappings
+
+
 def check_caches(image, tmp, trusted, library):
     main = extract(image, CACHE, tmp).read_bytes()
     magic = b'dyld_v1  arm64e\0'
@@ -158,6 +209,9 @@ def check_caches(image, tmp, trusted, library):
         raise ValueError('expected the arm64e dyld shared cache')
     offset, size = struct.unpack_from('<QQ', main, 40)
     results = {CACHE: check_signature(main, offset, size, trusted, 14)}
+    base, span = struct.unpack_from('<QQ', main, 224)
+    region = (base, base + span)
+    results[CACHE]['mappings'] = cache_mappings(main, offset, region, base)
     # Check each framework's install name in the signed dyld_cache_image_info array.
     images, image_count = struct.unpack_from('<II', main, 448)
     image_info = struct.Struct('<QQQII')
@@ -180,7 +234,7 @@ def check_caches(image, tmp, trusted, library):
     entry = struct.Struct('<16sQ32s')
     if not count or table + count * entry.size > offset:
         raise ValueError('invalid signed subcache table')
-    for expected_uuid, _, name in entry.iter_unpack(main[table:table + count * entry.size]):
+    for expected_uuid, vm_offset, name in entry.iter_unpack(main[table:table + count * entry.size]):
         suffix = name.rstrip(b'\0').decode('ascii')
         if not re.fullmatch(r'\.\d+(?:\.[a-z]+)?', suffix) or CACHE + suffix in results:
             raise ValueError(f'invalid or duplicate subcache suffix {suffix!r}')
@@ -190,6 +244,10 @@ def check_caches(image, tmp, trusted, library):
                 raise ValueError(f'{suffix}: wrong cache architecture or UUID')
             offset, size = struct.unpack_from('<QQ', data, 40)
             results[CACHE + suffix] = check_signature(data, offset, size, trusted, 14)
+            results[CACHE + suffix]['mappings'] = cache_mappings(data, offset, region, base + vm_offset)
+    ranges = sorted((m['address'], m['address'] + m['bytes']) for f in results.values() for m in f['mappings'])
+    if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+        raise ValueError('overlapping signed dyld cache mappings')
     return results, frameworks, flashlight_path
 
 
@@ -260,6 +318,11 @@ def main():
                         files[path]['power_source_keys'] = runpy.run_path(str(test))['check_powerd'](member_file)
             else:
                 files, volume['frameworks'], volume['flashlight_image'] = check_caches(image, tmp, trusted, args.libzbitmap)
+                mappings = [m for member in files.values() for m in member['mappings']]
+                slides = [m['slide'] for m in mappings if 'slide' in m]
+                volume['slide_totals'] = {field: sum(s[field] for s in slides)
+                                          for field in ('pages', 'plain', 'instruction_auth', 'data_auth', 'address_diverse')}
+                print(f"PASS: {len(mappings)} mappings, {len(slides)} slide tables, {volume['slide_totals']}", flush=True)
             results[name] = dict(volume, files=files)
             pages = sum(f['verified_pages'] for f in files.values())
             print(f'PASS: {name}: {len(files)} files and {pages} original signed pages', flush=True)
