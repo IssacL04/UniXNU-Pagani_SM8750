@@ -22,6 +22,11 @@ fetch = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustC
 "DeviceTree.n841ap.im4p" = "f9aef993e1896526ee5f21b8986c8331930068249fd0168efc49961bc702400c"
 "094-31934-044.dmg.aea.trustcache" = "aa144dad088e904076f28a8727f25dcf5151768dc7ddd9a4de3c8782c3a22e2f"
 "094-32062-044.dmg.aea.trustcache" = "c56582b7c5b5cbfbe83ce467a1bbd59acaffb1871e367b1076e2ee1815479485"
+"094-31934-044.dmg.aea" = "c2f49bfce5b7f06721fcbd832e84f1d1754cb255269dbb2f6e3ee8eaa9e137cc"
+"094-32062-044.dmg.aea" = "fab4a6da3541f4ce15dd23fc53cbe46a6ec4c609ac43bc6a9874b831515241cf"
 
 [root]
 os_volume_uuid = "D38FFE6A-C933-4C2C-BDE0-CCCDC3889156"
+os_image_sha256 = "d2d33766d9b750d544041e5f6529d95c40bf92cb52c8d20621d75e6064d2db1b"
+systemos_volume_uuid = "9F1E9F09-B2A0-4844-98CB-E1025B99C4CE"
+systemos_image_sha256 = "7c4d91816b44f404a1ce9c3d90a80052e00584037af92c47070b01c3db2552c8"
