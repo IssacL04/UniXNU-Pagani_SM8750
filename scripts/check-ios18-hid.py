@@ -42,6 +42,7 @@ def compile_hid(work, hid, graphics, inputs, device):
         'IOKit/hidsystem': hid / 'IOHIDSystem/IOKit/hidsystem',
         'IOKit/graphics': graphics / 'IOGraphicsFamily/IOKit/graphics',
         'DriverKit': xnu / 'iokit/DriverKit',
+        'HIDDriverKit/IOReturn.h': xnu / 'iokit/IOKit/IOReturn.h',
         'HIDDriverKit/IOHIDDeviceTypes.h': hid / 'IOHIDFamily/IOHIDDeviceTypes.h',
     }.items():
         dest = include / name
@@ -58,12 +59,16 @@ def compile_hid(work, hid, graphics, inputs, device):
     iig = ([Path(os.environ['XCTOOLCHAIN_PREFIX']) / 'bin/iig']
            if os.environ.get('XCTOOLCHAIN_PREFIX') else ['xcrun', 'iig'])
     xnu_headers = [xnu / folder for folder in ('libkern', 'pexpert', 'iokit', 'osfmk', 'bsd', 'EXTERNAL_HEADERS')]
-    subprocess.run([*iig, '--def', hid / 'HIDDriverKit/IOHIDDevice.iig', '--framework-name', 'HIDDriverKit',
-                    '--header', include / 'HIDDriverKit/IOHIDDevice.h', '--impl', work / 'IOHIDDevice.iig.cpp',
-                    '--', '-include', types, '-I', include, *[f'-I{path}' for path in xnu_headers],
-                    '-F', TREE / '.cache/fakeroot/System/Library/Frameworks', '-I', sdk / 'usr/include',
-                    '-isysroot', sdk, '-x', 'c++', '-std=gnu++2b', '-D__IIG=1',
-                    '-DDRIVERKIT_PRIVATE=1', '-DTARGET_OS_DRIVERKIT=1'], check=True)
+    dispatch = []
+    for name in ('IOHIDDevice', 'IOHIDInterface'):
+        impl = work / (name + '.iig.cpp')
+        subprocess.run([*iig, '--def', hid / 'HIDDriverKit' / (name + '.iig'), '--framework-name', 'HIDDriverKit',
+                        '--header', include / 'HIDDriverKit' / (name + '.h'), '--impl', impl,
+                        '--', '-include', types, '-I', include, *[f'-I{path}' for path in xnu_headers],
+                        '-F', TREE / '.cache/fakeroot/System/Library/Frameworks', '-I', sdk / 'usr/include',
+                        '-isysroot', sdk, '-x', 'c++', '-std=gnu++2b', '-D__IIG=1',
+                        '-DDRIVERKIT_PRIVATE=1', '-DTARGET_OS_DRIVERKIT=1'], check=True)
+        dispatch.append(impl)
     objdir = TREE / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     compile_command = runpy.run_path(str(TREE / 'scripts/build-arm-platform.py'))['compile_command']
     spi = TREE / 'drivers/QcomGeniSpi'
@@ -80,7 +85,7 @@ def compile_hid(work, hid, graphics, inputs, device):
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
              [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
-              FIXTURES / 'pagani-hid-abi.cpp', *elements]),
+              FIXTURES / 'pagani-hid-abi.cpp', *elements, *dispatch]),
             ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
                                                 *parser_sources, debug])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
@@ -89,7 +94,7 @@ def compile_hid(work, hid, graphics, inputs, device):
             cmd = compile_command(record, source, obj)
             if source.name == 'pagani-hid-abi.cpp':
                 cmd.extend(['-include', layout])
-            if source.is_relative_to(hid) or source.name == 'pagani-hid-abi.cpp':
+            if source.is_relative_to(hid) or source in dispatch or source.name == 'pagani-hid-abi.cpp':
                 cmd.extend(['-I', hid / 'IOHIDFamily', '-I', system / 'IOKit/hidsystem'])
             if source.name == 'IOHIDElementPrivate.cpp':
                 # Published wire IDs from AppleHIDUsageTables.h, IOHIDFamily-1035.70.7.
@@ -98,10 +103,38 @@ def compile_hid(work, hid, graphics, inputs, device):
                             '-DkHIDUsage_AppleVendor_Payload=0x25'])
             subprocess.run([*cmd, '-I', include, '-I', inputs, '-I', spi, '-I', TREE / 'kits/Sm8750Platform',
                             '-I', device / 'package', '-idirafter', sdk / 'usr/include',
-                            f'-fdebug-prefix-map={work}=pagani-hid-generated', f'-DPAGANI_DONOR_HID_BYTES={HID_BASE_BYTES}'],
+                            f'-ffile-prefix-map={work}=pagani-hid-generated', f'-DPAGANI_DONOR_HID_BYTES={HID_BASE_BYTES}'],
                            cwd=record['directory'], check=True)
             check_object(obj.read_bytes(), source.name)
-    return [work / (source.stem + '.o') for source in [*parser_sources, debug, *elements]]
+    return [work / (source.stem + '.o') for source in [*parser_sources, debug, *elements, *dispatch]]
+
+
+def donor_layout(donor, obj, name, size):
+    slots = object_slots(obj, f'__ZTV{len(name)}{name}')
+    getter, = [i for i, (symbol, _) in enumerate(slots) if symbol == f'__ZNK{len(name)}{name}12getMetaClassEv']
+    match_donor(donor, [sig for _, sig in slots], getter, 'com.apple.iokit.IOHIDFamily', name, instance_bytes=size)
+    return dict(instance_bytes=size, authenticated_slots=len(slots))
+
+
+def link_definitions(output, *inputs):
+    subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', '18.0', '18.0',
+                    '-o', output, *inputs], check=True)
+    check_object(output.read_bytes(), output.name)
+    return set(subprocess.check_output(['xcrun', 'nm', '-jgU', output], text=True).splitlines())
+
+
+def qualify_hid_dispatch(work, archive, donor):
+    action = 'OSAction_IOHIDDevice__CompleteReport'
+    layout = donor_layout(donor, work / 'IOHIDDevice.iig.o', action, 32)
+    # PaganiButtons inherits Dispatch from IOHIDDevice. Select the interface
+    # entry as well so ld checks both generated implementations together.
+    interface = '__ZN14IOHIDInterface8DispatchE5IORPC'
+    definitions = link_definitions(work / 'driverkit-link.o', '-u', interface, work / 'PaganiButtons.o', archive)
+    required = {interface, '__ZN11IOHIDDevice8DispatchE5IORPC', '__ZN11IOHIDDevice27CreateAction_CompleteReportEmPP8OSAction',
+                f'__ZTV{len(action)}{action}'}
+    if required - definitions:
+        raise ValueError(f'incomplete native HID dispatch link: missing {sorted(required - definitions)}')
+    return dict(action=action, **layout, linked_definitions=sorted(required))
 
 
 def archive_reports(work, objects, donor):
@@ -110,10 +143,7 @@ def archive_reports(work, objects, donor):
     # Start at the factory used by IOHIDDevice and let ld extract members by reference.
     linked = work / 'element-report-link.o'
     factory = '__ZN27IOHIDDeviceElementContainer14withDescriptorEPvyP11IOHIDDevice'
-    subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', '18.0', '18.0',
-                    '-u', factory, '-o', linked, archive], check=True)
-    check_object(linked.read_bytes(), linked.name)
-    definitions = set(subprocess.check_output(['xcrun', 'nm', '-jgU', linked], text=True).splitlines())
+    definitions = link_definitions(linked, '-u', factory, archive)
     imports = subprocess.check_output(['xcrun', 'nm', '-ju', linked], text=True).splitlines()
     parser_calls = {name for name in subprocess.check_output(
         ['xcrun', 'nm', '-ju', work / 'IOHIDElementContainer.o'], text=True).splitlines() if name.startswith('_HID')}
@@ -125,12 +155,9 @@ def archive_reports(work, objects, donor):
     layouts = {}
     for name, size in ELEMENT_SIZES.items():
         obj = work / (('IOHIDElementPrivate' if name == 'IOHIDElement' else name) + '.o')
-        slots = object_slots(obj, f'__ZTV{len(name)}{name}')
-        getter, = [i for i, (symbol, _) in enumerate(slots) if symbol == f'__ZNK{len(name)}{name}12getMetaClassEv']
-        match_donor(donor, [signature for _, signature in slots], getter, 'com.apple.iokit.IOHIDFamily', name,
-                    instance_bytes=size)
-        layouts[name] = dict(instance_bytes=size, authenticated_slots=len(slots))
+        layouts[name] = donor_layout(donor, obj, name, size)
     return archive, dict(members=[obj.name for obj in objects], element_classes=layouts,
+                         driverkit=qualify_hid_dispatch(work, archive, donor),
                          resolved_parser_calls=sorted(parser_calls), remaining_family_imports=family_imports,
                          sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
 
