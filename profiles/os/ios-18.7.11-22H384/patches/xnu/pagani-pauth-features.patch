@@ -1,0 +1,102 @@
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -2491,6 +2491,10 @@
+ #define ID_AA64ISAR2_EL1_BC_MASK        (0xfull << ID_AA64ISAR2_EL1_BC_OFFSET)
+ #define ID_AA64ISAR2_EL1_BC_EN          (1ull << ID_AA64ISAR2_EL1_BC_OFFSET)
+
++#define ID_AA64ISAR2_EL1_PAC_FRAC_OFFSET 24
++#define ID_AA64ISAR2_EL1_APA3_OFFSET     12
++#define ID_AA64ISAR2_EL1_GPA3_OFFSET     8
++
+ #define ID_AA64ISAR2_EL1_RPRES_OFFSET   4
+ #define ID_AA64ISAR2_EL1_RPRES_MASK     (0xfull << ID_AA64ISAR2_EL1_RPRES_OFFSET)
+ #define ID_AA64ISAR2_EL1_RPRES_EN       (1ull << ID_AA64ISAR2_EL1_RPRES_OFFSET)
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -773,6 +773,43 @@
+ 	MSR_VBAR_EL1_X0
+
+ #if HAS_APPLE_PAC
++#if HAS_NATIVE_PAC
++	// All CPUs share signed kernel objects. Check address and generic
++	// authentication, then compare the algorithm, level and PAC layout.
++Lnative_pac_check_cpu:
++	mrs		x0, ID_AA64ISAR1_EL1
++	mrs		x1, S3_0_C0_C6_2		// ID_AA64ISAR2_EL1
++	ubfx	x2, x0, #ID_AA64ISAR1_EL1_APA_OFFSET, #8	// APA, API
++	ubfx	x3, x1, #ID_AA64ISAR2_EL1_APA3_OFFSET, #4
++	orr		x3, x3, x2
++	cbz		x3, Lnative_pac_incompatible
++	ubfx	x0, x0, #ID_AA64ISAR1_EL1_GPA_OFFSET, #8	// GPA, GPI
++	ubfx	x3, x1, #ID_AA64ISAR2_EL1_GPA3_OFFSET, #4
++	orr		x3, x3, x0
++	cbz		x3, Lnative_pac_incompatible
++
++	// Save the relevant low 32 bits of ISAR1 followed by those of ISAR2.
++	lsl		x2, x2, #ID_AA64ISAR1_EL1_APA_OFFSET
++	orr		x2, x2, x0, lsl #ID_AA64ISAR1_EL1_GPA_OFFSET
++	and		x3, x1, #(0xff << ID_AA64ISAR2_EL1_GPA3_OFFSET)
++	and		x1, x1, #(0xf << ID_AA64ISAR2_EL1_PAC_FRAC_OFFSET)
++	orr		x1, x1, x3
++	orr		x2, x2, x1, lsl #32
++	adrp	x0, EXT(arm64_native_pac_cpu_features)@page
++	add		x0, x0, EXT(arm64_native_pac_cpu_features)@pageoff
++	cbnz	x21, Lnative_pac_compare_cpu
++	str		x2, [x0]
++	dc		cvac, x0
++	dsb		sy
++	b		Lnative_pac_cpu_ready
++Lnative_pac_compare_cpu:
++	ldr		x1, [x0]
++	cmp		x1, x2
++	b.eq	Lnative_pac_cpu_ready
++Lnative_pac_incompatible:
++	b		Lnative_pac_incompatible
++Lnative_pac_cpu_ready:
++#endif /* HAS_NATIVE_PAC */
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -81,6 +81,10 @@
+ SECURITY_READ_ONLY_LATE(vm_address_t)   commpage_rw_addr = 0;
+ SECURITY_READ_ONLY_LATE(vm_address_t)   commpage_kernel_ro_addr = 0;
+ SECURITY_READ_ONLY_LATE(uint64_t)       _cpu_capabilities = 0;
++#if HAS_NATIVE_PAC
++/* Written by the boot CPU before the MMU is enabled, checked on every warm reset. */
++SECURITY_READ_ONLY_LATE(uint64_t)       arm64_native_pac_cpu_features = 0;
++#endif
+ SECURITY_READ_ONLY_LATE(vm_address_t)   commpage_rw_text_addr = 0;
+
+ extern user64_addr_t commpage_text64_location;
+@@ -497,17 +501,25 @@
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
++	uint64_t api = isar1 & ID_AA64ISAR1_EL1_API_MASK;
++#if HAS_NATIVE_PAC
++	/* Only one address algorithm is implemented. Its four-bit field encodes
++	 * the same PAuth levels for QARMA5, QARMA3 and an implementation-defined algorithm. */
++	uint64_t qarma5 = (arm64_native_pac_cpu_features & ID_AA64ISAR1_EL1_APA_MASK) >> ID_AA64ISAR1_EL1_APA_OFFSET;
++	uint64_t qarma3 = (arm64_native_pac_cpu_features >> (32 + ID_AA64ISAR2_EL1_APA3_OFFSET)) & 0xf;
++	api |= (qarma5 | qarma3) << ID_AA64ISAR1_EL1_API_OFFSET;
++#endif
++	if (api >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
+ 		gARM_FEAT_PAuth = 1;
+ 		bits |= kHasFeatPAuth;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
++	if (api >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
+ 		gARM_FEAT_PAuth2 = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
++	if (api >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
+ 		gARM_FEAT_FPAC = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
++	if (api >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
+ 		gARM_FEAT_FPACCOMBINE = 1;
+ 	}
+ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
