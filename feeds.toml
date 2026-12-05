@@ -2,4 +2,4 @@
 name = "sm8750"
 kind = "soc"
 git = "https://github.com/IssacL04/UniXNU-sm8750-common.git"
-commit = "feaa135df4763e3c19a155402e6b17b124a12e13"
+# The selected OS lock pins the SoC. Darwin 24 carries a separate reset and topology patch.

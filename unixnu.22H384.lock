@@ -18,5 +18,8 @@ commit = "8b02fc711d41a40477bfe857dd39755f250d1d7e"
 [source."libpthread"]
 commit = "1ebf56b3a702df53213c2996e5e128a535d2577e"
 
+[source."sm8750"]
+commit = "da255ea0dee62141b2500063e24341665d864b8c"
+
 [source."xnu"]
 commit = "43a90889846e00bfb5cf1d255cdc0a701a1e05a4"

@@ -161,13 +161,20 @@ boot_logo = "applelogo@1792~iphone.im4p"
 fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
 
 [os_overrides."ios-18.7.11-22H384".components]
-include = ["PaganiArmCpu", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
+include = ["NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
 
 [os_overrides."ios-18.7.11-22H384".kernel]
 defconfig = "oneplus13t_ios18_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8750.config"]
 patch_series = ["os:patches/xnu/series"]
-archives = ["build-corecrypto-14.py", "build-corecrypto-14.py --namespace", "build-libpthread-kernel.py", "component:PaganiArmCpu"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "build-libpthread-kernel.py",
+  "component:PaganiArmCpu",
+  "component:NativeUfs",
+  "check-ios18-storage-abi.py --kernelcache {kernelcache}",
+]
 
 [os_overrides."ios-18.7.11-22H384".kernel.prelink]
 tool = "kits/XnuPrelink/emit_prelink.py"
