@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the native PKX110 HID archives and qualify their ABI, reports and touch transport."""
+"""Build and qualify the PKX110 button, touch and SSC motion HID archives."""
 import argparse
 import hashlib
 import json
@@ -22,6 +22,7 @@ HID_REV = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'
 GRAPHICS_REV = '4d3fd008c80d1414c9da8f02ea67d534b47158c2'
 DONOR_SHA256 = '557ccde6e0a233594a7328df5177a77c2976e23e4c5dbb6132829bc0ed50fb70'
 HID_BASE_BYTES = 208
+MOTION_CORE = ('SensorsPb', 'SensorsSsc', 'SensorsFixed', 'SensorsOrient', 'SensorsCore')
 ELEMENT_SIZES = {'IOHIDElement': 32, 'IOHIDElementContainer': 24, 'IOHIDDeviceElementContainer': 32,
                  'IOHIDElementPrivate': 232, 'IOHIDEventQueue': 152, 'IOHIDReportElementQueue': 168}
 
@@ -35,7 +36,7 @@ def pinned_source(name, revision):
     return source
 
 
-def compile_hid(work, hid, graphics, inputs, device):
+def compile_hid(work, hid, graphics, inputs, device, sensors):
     xnu = TREE / '.cache/xnu-work'
     include = work / 'include'
     for name, path in {
@@ -97,9 +98,9 @@ def compile_hid(work, hid, graphics, inputs, device):
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
              [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
-              FIXTURES / 'pagani-hid-abi.cpp', *elements, *dispatch, *device_sources]),
+              sensors / 'PaganiMotionDevice.cpp', FIXTURES / 'pagani-hid-abi.cpp', *elements, *dispatch, *device_sources]),
             ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
-                                                *parser_sources, debug])):
+                                                *(sensors / (name + '.c') for name in MOTION_CORE), *parser_sources, debug])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
         for source in sources:
             obj = work / (source.stem + '.o')
@@ -163,7 +164,7 @@ def qualify_device(work, archive, donor):
                             ('IOHIDOOBReportDescriptor', work / 'IOHIDLibUserClient.o', 256)]:
         classes[name] = donor_layout(donor, obj, name, size)
     # Link the same two consumers that pull in the base class in the actual kernel.
-    consumers = [work / name for name in ('PaganiButtons.o', 'PaganiTouch.o')]
+    consumers = [work / name for name in ('PaganiButtons.o', 'PaganiTouch.o', 'PaganiMotionDevice.o')]
     defined = link_definitions(work / 'device-link.o', *consumers, archive)
     undefined = subprocess.check_output(['xcrun', 'nm', '-ju', *consumers, work / 'IOHIDDevice.iig.o'], text=True)
     required = {name for name in undefined.splitlines() if re.match(r'^__Z(?:NK?|TV)11IOHIDDevice', name)}
@@ -217,7 +218,7 @@ def archive_reports(work, objects, donor):
                          sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
 
 
-def check_reports(work, hid, device, inputs):
+def check_reports(work, hid, device, inputs, sensors):
     system = hid / 'IOHIDSystem'
     binary = work / 'hid-reports'
     # The archive build puts Darwin as/ld first on PATH even on Linux. Use the host toolchain throughout.
@@ -242,6 +243,28 @@ def check_reports(work, hid, device, inputs):
     subprocess.run(['/usr/bin/c++', '-std=c++17', *flags, '-I', work, FIXTURES / 'pagani-hid-digitizer.cpp',
                     *[parser_objects / (src.stem + '.o') for src in sources], '-o', binary], env=host_env, check=True)
     subprocess.run([binary], check=True)
+
+    # Exercise the production sensor device with the same release's descriptor
+    # parser, fixed-point scaler and three motion report handlers.
+    elements = (hid / 'IOHIDFamily/IOHIDElementPrivate.cpp').read_text()
+    scaler, = re.findall(r'^IOFixed IOHIDElementPrivate::getScaledFixedValue\(IOHIDValueScaleType type\)\s*\{[\s\S]*?^\}', elements, re.M)
+    handlers = [scaler]
+    for name in ('Accel', 'Gyro', 'Compass'):
+        body, = re.findall(r'^void IOHIDEventDriver::handle' + name + r'Report\([^\n]*\)\s*\{[\s\S]*?^\}', driver, re.M)
+        handlers.append(body)
+    (work / 'motion-methods.inc').write_text('\n'.join(handlers) + '\n')
+    includes = work / 'motion-host'
+    (includes / 'IOKit/hid').mkdir(parents=True)
+    (includes / 'IOKit/hid/IOHIDDevice.h').touch()
+    (includes / 'IOKit/IOBufferMemoryDescriptor.h').touch()
+    core_sources = [sensors / (name + '.c') for name in MOTION_CORE]
+    subprocess.run(['/usr/bin/cc', '-std=c11', '-c', *core_sources], cwd=parser_objects, env=host_env, check=True)
+    motion = work / 'motion-reports'
+    subprocess.run(['/usr/bin/c++', '-std=c++20', *flags, '-I', includes, '-I', work, '-I', sensors,
+                    FIXTURES / 'pagani-hid-motion.cpp', *[parser_objects / (name + '.o') for name in MOTION_CORE],
+                    *[parser_objects / (src.stem + '.o') for src in sources if src.parent.name == 'IOHIDDescriptorParser'],
+                    '-o', motion], env=host_env, check=True)
+    subprocess.run([motion], check=True)
 
     methods = []
     for filename, names in [('IOHIDDevice.cpp', ['IOHIDDevice::handleOpen', 'IOHIDDevice::handleClose',
@@ -378,18 +401,21 @@ def main():
     captured = args.dtb if args.dtb is not None else device / 'sysinfo/live.dtb'
     wiring = check_wiring(captured, device) if args.dtb is not None or captured.exists() else None
     inputs = TREE / 'drivers/PaganiInput'
+    sensors = TREE / 'drivers/PaganiSensors'
     hid = pinned_source('IOHIDFamily', HID_REV)
     graphics = pinned_source('IOGraphics', GRAPHICS_REV)
     with tempfile.TemporaryDirectory(dir=build) as folder:
         work = Path(folder)
-        report_objects = compile_hid(work, hid, graphics, inputs, device)
+        report_objects = compile_hid(work, hid, graphics, inputs, device, sensors)
         report_archive, report_support = archive_reports(work, report_objects, donor)
         obj = work / 'PaganiButtons.o'
         slots = object_slots(obj, '__ZTV13PaganiButtons')
         probe = object_slots(work / 'pagani-hid-abi.o', '__ZTV17PaganiHidAbiProbe')
         touch = object_slots(work / 'PaganiTouch.o', '__ZTV11PaganiTouch')
+        motion = object_slots(work / 'PaganiMotionDevice.o', '__ZTV18PaganiMotionDevice')
         if (len(slots) != 207 or [sig for _, sig in slots] != [sig for _, sig in touch] or any(sig[0] != 1 for _, sig in slots)
-                or [sig for _, sig in slots] != [sig for _, sig in probe]):
+                or [sig for _, sig in slots] != [sig for _, sig in probe]
+                or [sig for _, sig in slots] != [sig for _, sig in motion]):
             raise ValueError('expected 207 authenticated IOHIDDevice slots')
         getter, = [i for i, (name, _) in enumerate(slots) if name == '__ZNK13PaganiButtons12getMetaClassEv']
         match_donor(donor, [sig for _, sig in slots], getter, 'com.apple.iokit.IOHIDFamily', 'IOHIDDevice',
@@ -407,8 +433,17 @@ def main():
         screen, = (p for p in multitouch['IOKitPersonalities'].values()
                    if p.get('IOProviderClass') == 'IOHIDInterface' and
                    {'DeviceUsagePage': 13, 'DeviceUsage': 4} in p.get('DeviceUsagePairs', []))
-        check_reports(work, hid, device, inputs)
+        sensor_driver, = (p for k in metadata['_PrelinkInfoDictionary'] for p in k.get('IOKitPersonalities', {}).values()
+                          if p.get('IOProviderClass') == 'IOHIDInterface' and p.get('IOClass') == 'IOHIDEventDriver'
+                          and p.get('CFBundleIdentifier') == 'com.apple.iokit.IOHIDFamily'
+                          and {'DeviceUsagePage': 32, 'DeviceUsage': 0x73} in p.get('DeviceUsagePairs', []))
+        sensor_matches = [usage for usage in (0x73, 0x76, 0x83)
+                          if {'DeviceUsagePage': 32, 'DeviceUsage': usage} in sensor_driver['DeviceUsagePairs']]
+        check_reports(work, hid, device, inputs, sensors)
         check_touch_transport(work, inputs, device)
+        motion_archive = work / 'libPaganiMotion.a'
+        motion_objects = [work / (name + '.o') for name in ('PaganiMotionDevice', *MOTION_CORE)]
+        subprocess.run(['xcrun', 'ar', 'rcs', motion_archive, *motion_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         touch_archive = work / 'libPaganiTouch.a'
         touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'PaganiGeniTouchController', 'S3910Geni', 'S3910', 'GeniSpi')]
         subprocess.run(['xcrun', 'ar', 'rcs', touch_archive, *touch_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
@@ -423,6 +458,11 @@ def main():
                       touch_class='PaganiTouch', touch_provider='PaganiGeniTouchController', mapper_nub='qup1-dma',
                       donor_touchscreen_match={'class': screen['IOClass'], 'manufacturer': screen['Manufacturer']},
                       touch_archive_sha256=hashlib.sha256(touch_archive.read_bytes()).hexdigest(),
+                      motion=dict(archive_sha256=hashlib.sha256(motion_archive.read_bytes()).hexdigest(),
+                                  members=[obj.name for obj in motion_objects], input_bytes=13, interval_bytes=5,
+                                  ssc_indications=3, boundary_reports=30, authenticated_virtual_slots=len(motion),
+                                  donor_sensor_personality=sensor_driver['IOPersonalityPublisher'],
+                                  donor_sensor_usage_matches=sensor_matches, qrtr_provider_integrated=False),
                       touch_spi_model={'dma': True, 'touchcomm_versions': [1, 2]},
                       dma_lifecycle_cases=['clean', 'recovered', 'busy', 'reset', 'unmap'],
                       touch_contacts=10, touch_report_bytes=62, buttons_report_bytes=2,
@@ -434,11 +474,12 @@ def main():
         temp_report.write_text(json.dumps(result, indent=2) + '\n')
         archive.replace(output / archive.name)
         touch_archive.replace(output / touch_archive.name)
+        motion_archive.replace(output / motion_archive.name)
         report_archive.replace(output / report_archive.name)
         temp_report.replace(report)
     layouts = len(ELEMENT_SIZES) + len(report_support['device']['classes']) + 1  # includes the DriverKit completion action
     print(f'PASS: native HID archives, {len(report_objects)} report objects, {layouts} donor class layouts, '
-          '207 IOHIDDevice slots, TouchComm v1/v2 and 1024 contact subsets through IOHIDEventDriver')
+          '207 IOHIDDevice slots, 3 SSC motion indications, TouchComm v1/v2 and 1024 contact subsets through IOHIDEventDriver')
 
 
 if __name__ == '__main__':

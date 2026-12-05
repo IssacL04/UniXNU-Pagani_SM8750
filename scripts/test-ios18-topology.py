@@ -66,7 +66,7 @@ def catalogue_entries(table):
     return entries
 
 
-def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, family_plist):
+def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, motion, family_plist):
     obj = objdir.parents[1] / 'iokit/DEVELOPMENT/KernelConfigTables.cpo'
     section = temp / 'personalities'
     subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__cstring={section}', obj, temp / 'table.o'],
@@ -96,14 +96,14 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, famil
     offset, length = struct.unpack('<QQ', smmu['reg'])
     start, physical, span = struct.unpack('<QQQ', nodes['/device-tree/arm-io']['ranges'])
     assert start <= offset and offset + length <= start + span and (physical + offset - start, length) == (0x15000000, 0x100000)
-    assert any(e['IOClass'] == 'IOHIDEventDriver' for e in entries) == touch
+    assert sum(e['IOClass'] == 'IOHIDEventDriver' for e in entries) == int(touch) + int(motion)
     if touch:
         controller = entry('PaganiGeniTouchController')
         assert controller['IOProviderClass'] == 'IOMapper' and controller['IOMatchCategory'] == controller['IOClass']
         assert controller['IOParentMatch'] == {'IOProviderClass': 'IOPlatformDevice', 'IONameMatch': 'qup1-dma'}
         service = entry('PaganiTouch')
         assert service['IOProviderClass'] == 'PaganiTouchController' and service['IOMatchCategory'] == 'PaganiTouch'
-        event_driver = entry('IOHIDEventDriver')
+        event_driver, = (e for e in entries if e['IOClass'] == 'IOHIDEventDriver' and e.get('Transport') == 'SPI')
         assert event_driver['DigitizerCollectionDispatch'] is True  # IOHIDEventDriver requires kOSBooleanTrue.
         assert event_driver == {
             'CFBundleIdentifier': 'com.apple.iokit.IOHIDFamily', 'IOClass': 'IOHIDEventDriver',
@@ -111,6 +111,12 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, famil
             'IOPropertyMatch': {'Product': 'Pagani S3910'}, 'Transport': 'SPI',
             'PrimaryUsagePage': 13, 'PrimaryUsage': 4, 'DigitizerCollectionDispatch': True,
         }
+    motion_drivers = [e for e in entries if e['IOClass'] == 'IOHIDEventDriver' and e.get('Transport') == 'QRTR']
+    assert motion_drivers == ([{
+        'CFBundleIdentifier': 'com.apple.iokit.IOHIDFamily', 'IOClass': 'IOHIDEventDriver',
+        'IOProviderClass': 'IOHIDInterface', 'IOParentMatch': {'IOProviderClass': 'PaganiMotionDevice'},
+        'Transport': 'QRTR', 'PrimaryUsagePage': 32, 'HIDDefaultBehavior': '',
+    }] if motion else [])
     cpu = entry('ArmCpu')
     assert cpu['IOProviderClass'] == 'IOPlatformDevice'
     targets = [key for key, props in nodes.items() if props.get('device_type') == cpu['IONameMatch'].encode() + b'\0']
@@ -127,7 +133,8 @@ def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, famil
             assert entry(name) == published[name], name
     print(f'PASS: compiled IOKit table matches the board and eight CPU nodes, '
           f'battery {"enabled" if battery else "off"}, buttons {"enabled" if buttons else "off"}, '
-          f'touch {"enabled" if touch else "off"}, UFS root {"enabled" if ufs else "off"}, native storage personalities {2 if family_plist else 0}')
+          f'touch {"enabled" if touch else "off"}, motion {"enabled" if motion else "off"}, '
+          f'UFS root {"enabled" if ufs else "off"}, native storage personalities {2 if family_plist else 0}')
 
 
 def disassemble(obj, symbol):
@@ -265,7 +272,8 @@ def main():
         ufs = flags.get('XNU_NATIVE_UFS') == '1'
         family_plist = ctx.tree / 'refer/IOStorageFamily/Info.plist' if ufs and flags.get('XNU_NATIVE_UFS_FAMILY_ARCHIVE') else None
         check_personalities(temp, objdir, nodes, ufs, flags.get('XNU_PAGANI_BATTERY') == '1',
-                            flags.get('XNU_PAGANI_BUTTONS') == '1', flags.get('XNU_PAGANI_TOUCH') == '1', family_plist)
+                            flags.get('XNU_PAGANI_BUTTONS') == '1', flags.get('XNU_PAGANI_TOUCH') == '1',
+                            flags.get('XNU_PAGANI_MOTION') == '1', family_plist)
         check_calendar(ctx.tree, nodes, args, device / 'sysinfo/live.dtb')
         check_timer(temp, objdir, env, nodes)
         check_registration(temp, ctx.tree, compiled)
