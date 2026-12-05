@@ -1,0 +1,149 @@
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -23,6 +23,7 @@
+ #include <sys/syscall.h>
+ #include <sys/systm.h>
+ #include <sys/user.h>
++#include <sys/mount.h>
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+ #include <sys/sysent.h>
+@@ -79,6 +80,122 @@
+ extern int mach_trap_count;
+ #endif
+ 
++#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS && defined(__arm64__)
++extern void boot_progress_trace(const char *) __attribute__((weak_import));
++static unsigned pagani_usb_service_mode;
++static uint64_t pagani_usb_service_window;
++
++/* A renewed budget keeps later pairing attempts visible without recording payloads or certificates. */
++static bool
++pagani_usb_service_allow(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	uint64_t period = (uint64_t)(uint32_t)(ns / 30000000000ull) << 32;
++	uint64_t old = __atomic_load_n(&pagani_usb_service_window, __ATOMIC_RELAXED);
++	for (unsigned retry = 0; retry < 8; ++retry) {
++		uint64_t used = (old & 0xffffffff00000000ull) == period ? (uint32_t)old : 0;
++		if (used >= 64) return false;
++		if (__atomic_compare_exchange_n(&pagani_usb_service_window, &old, period | (used + 1), false,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return true;
++	}
++	return false;
++}
++
++static const char *
++pagani_usb_find(const char *bytes, size_t size, const char *word)
++{
++	size_t length = strlen(word);
++	if (length > size) return NULL;
++	for (size_t i = 0; i <= size - length; ++i)
++		if (!memcmp(bytes + i, word, length)) return bytes + i;
++	return NULL;
++}
++
++/* Only fixed protocol names leave this function; unrecognised user data is never printed. */
++static const char *
++pagani_usb_plist_name(const char *bytes, size_t size, const char *key)
++{
++	const char *at = pagani_usb_find(bytes, size, key);
++	if (!at) return NULL;
++	at += strlen(key);
++	const char *limit = bytes + size;
++	while (at < limit && (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n')) ++at;
++	if ((size_t)(limit - at) < 8 || strncmp(at, "<string>", 8)) return NULL;
++	at += 8;
++	static const char *const names[] = {"Pair", "ValidatePair", "StartSession", "StartService", "QueryType", "GetValue",
++	    "UserDeniedPairing", "PairingDialogResponsePending", "PasswordProtected", "InvalidHostID", "InvalidPairRecord",
++	    "MissingPairRecord", "MissingHostID", "MissingSystemBUID", "InvalidResponse", "GetProhibited"};
++	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
++		size_t n = strlen(names[i]);
++		if ((size_t)(limit - at) >= n + 9 && !memcmp(at, names[i], n) && !memcmp(at + n, "</string>", 9)) return names[i];
++	}
++	return NULL;
++}
++
++static void
++pagani_usb_service_trace(proc_t p, unsigned code, uthread_t u, bool end, int error)
++{
++	if (!end || !boot_progress_trace) return;
++	const char *process = proc_best_name(p);
++	bool lockdown = !strcmp(process, "lockdownd");
++	if (!lockdown && strcmp(process, "SpringBoard")) return;
++	unsigned mode = __atomic_load_n(&pagani_usb_service_mode, __ATOMIC_RELAXED);
++	if (!mode) {
++		unsigned usb = 0;
++		mode = PE_parse_boot_argn("pagani-usb", &usb, sizeof(usb)) && usb == 1 ? 2 : 1;
++		__atomic_store_n(&pagani_usb_service_mode, mode, __ATOMIC_RELAXED);
++	}
++	if (mode != 2) return;
++	char text[160];
++	if (code == SYS_statfs64) {
++		char path[64]; size_t length = 0;
++		if (copyinstr(u->uu_arg[0], path, sizeof(path), &length) ||
++		    (strcmp(path, "/") && strcmp(path, "/System") && strcmp(path, "/usr/libexec/lockdownd"))) return;
++		fsid_t fsid = {{0, 0}}; uint32_t flags = 0;
++		if (!error && (copyin(u->uu_arg[1] + offsetof(struct statfs64, f_fsid), &fsid, sizeof(fsid)) ||
++		    copyin(u->uu_arg[1] + offsetof(struct statfs64, f_flags), &flags, sizeof(flags)))) return;
++		if (!pagani_usb_service_allow()) return;
++		snprintf(text, sizeof(text), "[usbmux] %s statfs %s err=%d fsid=%x:%x flags=%x", process, path, error,
++		    (unsigned)fsid.val[0], (unsigned)fsid.val[1], (unsigned)flags);
++		boot_progress_trace(text);
++		return;
++	}
++	if (!lockdown) return;
++	bool input = code == SYS_read || code == SYS_read_nocancel || code == SYS_recvfrom || code == SYS_recvfrom_nocancel;
++	bool output = code == SYS_write || code == SYS_write_nocancel || code == SYS_sendto || code == SYS_sendto_nocancel;
++	if ((input || output) && !error && u->uu_rval[0] > 0) {
++		size_t count = u->uu_rval[0];
++		if (count > u->uu_arg[2]) count = u->uu_arg[2];
++		if (count > 32768) count = 32768;
++		char bytes[512];
++		const char *request = NULL, *reply_error = NULL;
++		bool binary = false;
++		for (size_t offset = 0; offset < count; offset += sizeof(bytes) - 128) {
++			size_t size = count - offset;
++			if (size > sizeof(bytes)) size = sizeof(bytes);
++			if (copyin(u->uu_arg[1] + offset, bytes, size)) return;
++			if (!offset && pagani_usb_find(bytes, size < 12 ? size : 12, "bplist00")) binary = true;
++			if (!request) request = pagani_usb_plist_name(bytes, size, "<key>Request</key>");
++			if (!reply_error) reply_error = pagani_usb_plist_name(bytes, size, "<key>Error</key>");
++		}
++		if ((!request && !reply_error && !binary) || !pagani_usb_service_allow()) return;
++		snprintf(text, sizeof(text), "[usbmux] pid=%d fd=%llu %s bytes=%u request=%s error=%s%s",
++		    proc_pid(p), (unsigned long long)u->uu_arg[0], input ? "rx" : "tx", u->uu_rval[0],
++		    request ? request : "-", reply_error ? reply_error : "-", binary ? " binary-plist" : "");
++		boot_progress_trace(text);
++		return;
++	}
++	bool connection = code == SYS_accept || code == SYS_accept_nocancel || code == SYS_connect || code == SYS_connect_nocancel;
++	if (!(connection || ((input || output) && error && error != EWOULDBLOCK && error != EINTR)) || !pagani_usb_service_allow()) return;
++	snprintf(text, sizeof(text), "[usbmux] pid=%d sc=%u fd=%llu err=%d ret=%x", proc_pid(p), code,
++	    (unsigned long long)u->uu_arg[0], error, u->uu_rval[0]);
++	boot_progress_trace(text);
++}
++#else
++#define pagani_usb_service_trace(p, code, u, end, error) ((void)0)
++#endif
++
+ /*
+  * Function:	unix_syscall
+  *
+@@ -180,6 +297,7 @@
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++	pagani_usb_service_trace(proc, code, uthread, true, error);
+ 
+ #if CONFIG_MACF
+ skip_syscall:
+@@ -260,6 +378,7 @@
+ #endif /* DEBUG || DEVELOPMENT */
+ 
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++	pagani_usb_service_trace(proc, code, uthread, true, error);
+ 
+ 	/*
+ 	 * Get index into sysent table

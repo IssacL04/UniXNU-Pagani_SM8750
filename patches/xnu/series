@@ -31,3 +31,6 @@ phone-compressor-thrashing.patch
 phone-vm-page-limits.patch
 phone-wifi-launchd-cache.patch
 phone-wifi-service-launch.patch
+phone-usb-service-trace.patch
+phone-usb-launch-policy.patch
+phone-union-one-volume.patch

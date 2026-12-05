@@ -1,0 +1,72 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8252,6 +8252,61 @@
+ 	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+ 	native_ls_store_status = removed;
+ }
++/* shortcut: the owner seed uses a flat XML policy; use plist tooling if its format changes. */
++static int
++pagani_usb_policy_merge(char *data, size_t size, size_t capacity)
++{
++	static const char key[] = "<key>com.apple.fairplayd.A2</key>";
++	static const char entry[] = "\t<key>com.apple.fairplayd.A2</key>\n\t<true/>\n";
++	if (size >= capacity || memchr(data, 0, size)) return EINVAL;
++	data[size] = 0;
++	char *dict = strnstr(data, "<dict>", size), *tail = strnstr(data, "</dict>", size);
++	if (strncmp(data, "<?xml", 5) || !dict || !tail || tail < dict ||
++	    strnstr(dict + 6, "<dict>", size - (dict + 6 - data)) || strnstr(tail + 7, "</dict>", size - (tail + 7 - data)) || !strnstr(tail + 7, "</plist>", size - (tail + 7 - data))) return EINVAL;
++	char *found = strnstr(dict, key, tail - dict);
++	if (found) {
++		found += sizeof(key) - 1;
++		while (*found == ' ' || *found == '\t' || *found == '\r' || *found == '\n') found++;
++		return found < tail && !strncmp(found, "<true/>", 7) ? 0 : EINVAL;
++	}
++	if (sizeof(entry) > capacity - size) return EFBIG;
++	memmove(tail + sizeof(entry) - 1, tail, size - (tail - data) + 1);
++	memcpy(tail, entry, sizeof(entry) - 1);
++	return 0;
++}
++
++static void
++pagani_usb_launch_policy(proc_t p, user_addr_t scratch)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("pagani-usb", &enabled, sizeof(enabled)) || enabled != 1) return;
++	static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
++	static const char temp[] = "/private/var/db/com.apple.xpc.launchd/disabled.pagani-tmp";
++	static char data[4096];
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (!error) {
++		int resid = 0;
++		error = vnode_vtype(vp) == VREG ? vn_rdwr(UIO_READ, vp, data, sizeof(data) - 1, 0,
++		    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, p) : EINVAL;
++		vnode_close(vp, FREAD, ctx);
++		if (!error) error = resid > 0 ? pagani_usb_policy_merge(data, sizeof(data) - 1 - resid, sizeof(data)) : EFBIG;
++	}
++	if (!error) {
++		error = native_gpu_addon_write(temp, (const uint8_t *)data, strlen(data), 0644, ctx);
++		if (error == -1) error = 0;
++		if (!error) error = copyout(temp, scratch + 0x800, sizeof(temp));
++		if (!error) error = copyout(path, scratch + 0x900, sizeof(path));
++		if (!error) {
++			struct rename_args request = {.from = scratch + 0x800, .to = scratch + 0x900};
++			int32_t result = 0;
++			error = rename(p, &request, &result);
++		}
++	}
++	printf("usbmux: FairPlay launch policy status %d\n", error);
++}
++
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8427,6 +8482,7 @@
+ 	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
+ 	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
+ 	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
++	pagani_usb_launch_policy(p, scratch);
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

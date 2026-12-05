@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix='pagani-metal-profile-') as directory:
     assert 'com.apple.iokit.IOGPUFamily' in board['kernel']['prelink']['roots']
     assert 'pagani-gpu=1' in board['payload']['kernel_args']
     for arg in ('pagani-gpu-maxlevel=9', 'pagani-gpu-dcvs-min=342', 'pagani-gpu-ttarget=85',
-                'pagani-ramoops=1', 'pagani-wifi-log=7', 'pagani-gpu-trace=0',
+                'pagani-ramoops=1', 'pagani-wifi-log=15', 'pagani-gpu-trace=0',
                 'sheng-log=1', 'pagani-ufslog-ms=3000', 'sheng-aks-sls=3'):
         assert board['payload']['kernel_args'].count(arg) == 1
     assert not any(arg.startswith(('pagani-gpu-profile=', 'pagani-gpu-acd=')) for arg in board['payload']['kernel_args'])

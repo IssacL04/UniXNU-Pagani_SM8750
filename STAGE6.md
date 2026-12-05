@@ -1894,3 +1894,242 @@ WCN7850 和 19 个 Peach 场景共 20 项完整栈 ASan/UBSan 检查通过，包
 GPU 仍为 342–734 MHz、85°C 常规控制和 105°C 紧急限制，`sysmem,nocb` 不变。日志仍每 3 秒写入此前已验证并获准使用的 32 MiB 预留区。D 盘 VHDX 约 38 GB，未到 80 GB 阈值，本轮构建没有失败。没有新云端内核任务，也没有重启、临时启动或刷写手机。下一次先验证桌面启动，再检查 lockdown/Trust 与 Wi-Fi，并在再次启动 UniXNU 前导出本轮日志。
 
 源码快照为 `.ci-inputs/oneplus13t-integrated-sources-20261108-v33.tar.gz`（544,817 字节，SHA-256 `13349ed1c6a04d9dce2c085935cca91754b52e619171830a318f0a24a4605b83`），包含七仓库源码、已有测试和说明；已核对文件系统补丁删除、最终 QMI 故障处理及 USB 状态比较均在包内，不含手机固件或原始日志。
+
+
+<a id="io7-device-20261116"></a>
+### IO7 实机测试（2026-11-16）
+
+19:59:43（Asia/Shanghai），用户确认 Fastboot 已连接并要求测试上次 IO7。重新核对镜像大小 102,178,816 字节、SHA-256 `ac1785baaf119bd6b5e1a88b125566e68522295c3d7cab71b2709c1fc90af6f8`、设备 `3B15BB01BAT00000`、`product=sun` 和 `is-userspace=no` 后，执行临时 `fastboot boot`。Sending 2.335 秒、Booting 0.337 秒均返回 OKAY，总耗时 3.050 秒，退出码 0。未刷写分区镜像；IO7 保留每 3 秒写入既有 32 MiB 预留区的日志配置。启动日志位于镜像目录的 `fastboot-boot-20261116-195943.log`。
+
+用户确认已进入桌面，随后确认 Wi-Fi 开关无法打开或会自动关闭。IO6 的苹果 logo 停留在本次观察中没有重现；Wi-Fi 尚未恢复。用户提供 `USB s14 d0 irq315（增加） on1 dc80600000 ev0 f0`，表明进入线缆通知阶段、goOnBus 返回成功、控制器报告 on-bus、中断增加且没有 SMMU 故障标志；这组数值本身不证明主机枚举或数据服务成功。
+
+20:01:11 和 20:02:27 的 Windows 检查未见 Apple USB 设备，首次 USBMux 列表为空，Apple Mobile Device Service 正在运行。20:04:01 再查时，`05AC:12AB` 的 Apple Mobile Device USB Composite Device 和 USB Device 均为 OK，确认本轮 USB 枚举成功。未根据检查间隔推断枚举延迟的原因。日志为镜像目录下 `usb-check-20261116-200113.log`、`usb-recheck-20261116-200242.log` 和 `usb-stage14-20261116-200415.log`。
+
+20:05:00 的只读探针发现本机 USBMux DeviceID 4，连接 lockdown 端口 62078 返回 Result 0；随后的 QueryType 在 5 秒读取超时，未取得有效响应。日志为 `lockdown-check-20261116-200505.log`。本轮没有发起配对、启动数据服务或修改手机设置，Trust/爱思和实际数据传输仍未通过。
+
+本次启动时没有合入新上游代码或重建镜像。用户随后回到 Android，日志导出和诊断结果见下节。
+
+
+<a id="io7-log-20261116"></a>
+### IO7 日志导出与故障定位（2026-11-16）
+
+Android ADB 确认 PKX110、normal boot，普通 shell 为 uid 2000，`su` 只读查询为 uid 0。复用 `scripts/read-recovery-ufslog.py` 的 `collect`，仅以 `su -c` 包装其读取回调。`unixnu` 指向 `/dev/block/sda16`，起点 359430144 个 512 字节扇区、容量 134217728 个扇区，与 `board.toml` 一致；完整读取末尾 33,554,432 字节到 `out/oneplus13t/logs/ufslog-io7-20261116.bin`。未写入手机或改变运行状态。
+
+现有 decoder 使用 `--from-file --no-export` 输出到 `out/oneplus13t/logs/decoded/20261116-200953-io7-20261116/`。头部为 boot_id `0x97ee188e`、ramoops run `0x756fad64`，149 轮、26 个有效槽、0 次写入错误，日志最后到约 402 秒。7,688 条记录全部通过 CRC，23 个序号缺失。离线解码器因没有同时采集的 RAM 对照而给出通用的旧日志提示；本次 run ID 与 IO6 不同，启动参数匹配 IO7，且记录了 IO7 新增的天线请求及其停止分支。保留原始窗口和解码结果。
+
+Wi-Fi 的直接停点在 `merged.log:2373`：38.877 秒，`peach: qmi antenna switch refused: result 1 error 94`，随后 `calibration startup stopped: -22`。本地 Linux QMI 头将 94 定义为 `QMI_ERR_NOT_SUPPORTED_V01`。`tools/peach.py` 的 cold-boot 路径在 antenna-switch 失败后立即返回，因此本轮尚未发送 antenna-grant、CAL_REPORT 和校准 mode 7；没有记录到 IO5/IO6 的固件断言，不能据此认为原校准问题已修好。AUX 仍返回 90 并按既有兼容处理继续，TME-Lite 请求返回 83；当前终止本次启动的是天线切换拒绝。后续无线状态一直为 stage 2、scans 0、bss 0、frames 0，supplicant 签名检查通过后退出重试。
+
+USB 的 `msgbuf.txt` 确认 AppleUSBMux 注册、480 Mbps High Speed、配置 1 和接口激活；几次停用时的统计均为少量读写、0 errors、0 short packets、0 dups。已有电脑侧证据确认 USBMux Connect 成功而 QueryType 无响应。`lockdownd` 在约 20.086 秒通过 exec 签名检查，所捕获记录中没有它的退出或崩溃，但缺少请求接收、读取等待和回复路径诊断，尚不能判定阻塞发生在端点传输还是服务处理。约 402 秒的捕获中也没有 SpringBoard 致命退出记录，与本轮桌面恢复一致。
+
+下一步 Wi-Fi 应核对天线切换/授权在本机固件上的适用条件，同时保留其他错误的停止边界；USB 应补足枚举后传输与 lockdownd 请求处理的证据。本轮只读取、解码日志并更新记录，没有修改驱动或重建镜像。
+
+
+<a id="combined-io8"></a>
+### 第八版：可选天线共享与 USB 服务诊断（2026-11-16）
+
+本轮以 11 月 16 日 IO7 实机日志为依据。Wi-Fi 在天线切换返回 94 后停止，尚未进入校准；USB 已枚举并接受 USBMux Connect，但 QueryType 无响应。候选继续使用 SM8750、iPadOS 17.7.11 / 21H461 和现有 GPU 配置。
+
+重新核对 [OnePlus CNSS2 main.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/6a196f79/vendor/qcom/opensource/wlan/platform/cnss2/main.c)：`cnss_request_antenna_sharing` 在切换失败后跳过 grant 返回，冷启动校准调用方忽略其返回值并继续发送 CAL_REPORT 和 mode 7。IO8 只对明确的 QMI 94 / NOT_SUPPORTED 采用兼容路径。switch 94 跳过 grant；grant 94 允许继续。其余拒绝和超时仍停止，CAL_REPORT 94 也停止。原有校准完成、重启及迟到通知保护保持。此改动修正 IO7 新增的阻断条件，旧校准固件断言是否仍出现需要实测。
+
+合入 [Ath12kWifi 8f34d54](https://github.com/UniXNU/Ath12kWifi/commit/8f34d543beeb6fa9431b9dc3b534419c4f48d38c)：将 skb 共享信息和分配树节点放到缓存堆内存，DMA 区只存报文；合入 [5f7f5a8](https://github.com/UniXNU/Ath12kWifi/commit/5f7f5a8a9f02f7ab45ed10a2f226e348c519a838)：连接且有接收流量时每 30 秒输出接收环计数。Pagani 的 `nw_board.diagnostics` 保持零，不自动请求额外固件统计。没有引入 macOS ABI 或更换无线源版本。
+
+USB 增加设备补丁 `phone-usb-service-trace.patch`，在 `pagani-usb=1` 下只记录 lockdownd 的 BSD socket/read/write/wait 调用进入和返回，包含 continuation 返回；每次启动最多 512 条加一条到限提示。记录线程、调用号、首项及第三项原始参数、错误码和返回值，不读取缓冲区内容、不改变返回值。未配对的进入记录可定位阻塞调用；没有记录不能排除 Mach IPC 或用户态初始化阻塞。主仓构建脚本把 `systemcalls.o` 加入 bootstrap 后的强制重编译集合，避免诊断被首轮关闭宏的对象覆盖。此轮 USB 修改用于定位超时，尚未确认其根因。检查过 QcomDwc3 `a3bb375` 的 UCSI 数据角色新接口，与本机当前设备模式无直接对应，未引入。
+
+已通过 WCN7850 加 22 个 Peach 场景的完整栈 ASan/UBSan 检查；新增 switch/grant 不支持场景继续完成校准及重启，CAL_REPORT 不支持场景保持失败。缓冲区、mainline runtime、EAPOL、runtime、锁、RX rate、control、crypto 和 supplicant 共 9 组现有回归通过。USB 硬件模型、服务策略与新诊断边界检查通过。工作区缺少完整无线依赖，检查改用已有隔离构建环境；新增诊断夹具在当前 sandbox 运行时关闭不兼容的 LeakSanitizer，ASan/UBSan 保留。完整 ARM64 构建和镜像封装结果如下。
+
+
+完整 ARM64 内核、组件编译和预链接通过，日志为 `/mnt/wsl/unixnu-build/artifacts/logs/usb-wifi-io8-20261116.log`。内核 SHA-256 为 `2922b7d9643836e9ebb4dbd4a567fe0e1cea7fbc8b96dbec87d02d214e01f23e`，保存于 `/mnt/wsl/unixnu-build/artifacts/local-io8-20261116/kernel/`。实际内核包含天线不支持兼容消息、接收环日志和 `[usbmux]` 服务诊断入口。构建的 21H461 USB ABI 审核通过；bootstrap 的缺组件链接阶段按现有流程生成编译记录，生产链接和预链接均返回成功。
+
+第八份镜像为 `out/oneplus13t/boot/metal-main-local-io8-20261116/boot.img`，102,178,816 字节，SHA-256 `fbf0e82b39d5127c877ac625d03101a2790a4bf52bc71e1fe3083addea47beb3`。配对 Run 42 Data UUID `E88AC71F-AF0E-485A-9077-4F7D81E3DC45`；Data/trust 与本轮已实测的 IO7 镜像内容逐字节一致，压缩 Data 的大小和 SHA-256 也与原构建报告相符。FAT 内核/Data/trust 回读、wlan ADT、全部候选启动参数和 Android v4 容器回读通过，`packaging.log` 位于镜像旁。
+
+保留 IO7 镜像。新镜像仍沿用已测 UEFI/stock DTB、4 GiB 内存窗、`sysmem,nocb`、GPU 342–734 MHz / 85°C 常规温控 / 105°C 紧急限制，以及每 3 秒写入既有 32 MiB 预留区的日志配置。本轮构建完成时 D 盘 VHDX 为 38,759,563,264 字节，未到 80 GB 阈值。源码快照为 `.ci-inputs/oneplus13t-integrated-sources-20261116-v34.tar.gz`，用于保存七仓库本地集成状态；没有推送或触发新云端构建，也没有操作手机。
+
+下一次临时启动后先确认桌面，再测试 Wi-Fi 开关和扫描、USBMux QueryType 与 Trust；回 Android 后导出该次日志，对照天线兼容消息、校准结果和 lockdownd 调用记录。IO8 的旧校准断言、USB 查询超时和实际网络功能均尚未完成实机验证。
+
+
+<a id="io8-device-20261116"></a>
+### IO8 临时启动（2026-11-16）
+
+用户确认 Fastboot 已连接后，22:15:24（Asia/Shanghai）重新核对 `3B15BB01BAT00000`、`product=sun`、`is-userspace=no`，以及 IO8 镜像大小和 SHA-256，与交付记录一致。执行临时 `fastboot boot`，Sending 2.334 秒、Booting 0.337 秒均 OKAY，总耗时 3.103 秒，退出码 0。未刷写分区镜像；镜像保留既有 32 MiB 预留区的诊断日志配置。日志为镜像目录中的 `fastboot-boot-20261116-221524.log`。
+
+22:16:22 的 Windows 检查尚未发现 Apple USB 设备，Apple Mobile Device Service 为 Running，USBMux 列表为空，因此尚不能发送 lockdown 查询。检查日志为 `usb-check-20261116-221638.log`。
+
+22:17:43 复查已枚举 `VID_05AC&PID_12AB`，Apple Mobile Device USB Composite Device 和 USB Device 均为 OK。USBMux 返回预期 UUID `F7C1658A-18B3-5D6D-B117-2E04FDC378ED`，DeviceID 为 6；连接 lockdown 端口 62078 返回 `Number=0`。发送只读 `QueryType` 后，读取响应长度在 5 秒接收超时处失败。日志为 `usb-recheck-20261116-221804.log`。因此本轮确认枚举及 USBMux Connect 成功，IO7 的 QueryType 超时仍复现，尚未测试 Trust 或配对。
+
+用户随后确认手机正常开机，但 Wi-Fi 仍无法打开，并已回到 Android 连接电脑。本次日志已按下节导出；USB 查询超时的阻塞位置尚未确定。
+
+
+<a id="io8-log-20261116"></a>
+### IO8 日志导出与故障定位（2026-11-16）
+
+Android ADB 确认 PKX110、normal boot，复用 `scripts/read-recovery-ufslog.py` 的 `collect`，以 `su -c` 包装读取回调。通过 root、`unixnu` 节点和分区起点/容量检查后，完整读取末尾 33,554,432 字节到 `out/oneplus13t/logs/ufslog-io8-20261116.bin`。本次导出只读，没有写入手机或改变其运行状态。
+
+离线解码目录为 `out/oneplus13t/logs/decoded/20261116-222648-io8-20261116/`。boot_id 为 `0x10419963f`、ramoops run 为 `0xee07c63d`，151 轮、44 个有效槽、0 次写入错误；12,698 条记录全部通过 CRC，序号 1 至 12,698 连续，最后一条在 374.600 秒。decoder 未提供同时采集的 RAM 对照，因此显示通用的旧日志提示；本次 run 与 IO7 不同，并包含 IO8 新增的天线兼容消息和 lockdownd 调用记录，可确认候选代码实际运行。
+
+Wi-Fi 的 IO7 阻断已解除：`merged.log:2651` 起，38.528 秒仍收到 antenna switch error 94，随后打印 `antenna sharing unsupported; continuing calibration without grant`；38.530 秒打印 `qmi calibration report done`。38.690 秒进入 MHI RDDM，故障区 `0+0x308` 记录 `cmnos_assert_patched.c:604:0x8Asserted in:0x1a9046c:0x1a90c80, line#192`，与已保存的 IO5 故障文本一致。48.530 秒 mode 7 请求超时 `-110`，冷启动停止。无线仍为 stage 2、扫描/BSS/帧均为零，与用户无法开启 Wi-Fi 的反馈一致。AUX 请求仍返回 90，TME-Lite 请求仍返回 83；它们与断言的因果关系尚未确定。其他 dump 内静态 assertion/AUX 字符串不作为本次崩溃原因。
+
+USB 方面，Windows 枚举及 USBMux Connect 成功、QueryType 超时的结果已记录在上一节。`msgbuf.txt` 仍有 High Speed、配置 1、接口激活及反复停用/重枚举；可见统计均为少量读写、0 errors、0 short packets、0 dups。这些计数不能证明 QueryType 已交付服务。lockdownd（pid 70）在 19.029 秒通过签名检查；新增诊断共 170 条，即 85 对进入/返回，全部返回 `err=0`，没有未配对调用，也未达到 512 条上限。按实际 21H461 构建的 syscall 头映射，调用为 read 5 次、read_nocancel 4 次、write 33 次、close 22 次、close_nocancel 15 次、kevent_qos 6 次。多数发生于 19.030 至 26.062 秒，之后直到 345.562 秒关机阶段才再出现一对 kevent_qos；345.571 秒 lockdownd 正常退出。
+
+本次没有记录到 lockdownd 的 socket/bind/listen/accept/recv 调用，也没有查询期间的 read/write。现有诊断不覆盖 Mach IPC、ioctl、工作队列等待和完整用户态调用栈，读写 fd 也未标注文件类型，因此不能把早期 read/write 认作 USB 请求，或据此判定服务监听已建立。后续 USB 应定位 lockdownd 的初始化/等待栈及 AppleUSBMux 到服务的请求交接；Wi-Fi 应围绕相同的校准固件断言核对 Peach 的固件、板级数据和原厂校准前置流程。本轮完成日志采集、分析及记录更新，没有修改驱动或生成下一版镜像。
+
+
+<a id="combined-io9"></a>
+### IO9：参考实现核查与候选修复（2026-11-16）
+
+IO8 已进入桌面，USB 枚举和 USBMux Connect 成功，但 QueryType 超时；Wi-Fi 在 CAL_REPORT 成功后进入 RDDM。此次针对这两个剩余故障核查最新参考仓库，保留同一 iPadOS 17.7.11 / 21H461 ABI。
+
+- [Galaxy Tab S7+ USB 记录](https://github.com/rui12366B/UniXNU-gts7xlwifi/blob/88b34f97100a01aab4ea6b86dc9c748b2114c382/docs/usb-plan.md) 的 main7 已在 21H461 返回 QueryType；其 [启动策略](https://github.com/rui12366B/UniXNU-gts7xlwifi/blob/88b34f97100a01aab4ea6b86dc9c748b2114c382/package/BootWatchdogPolicy.c) 禁用了反复退出的 `com.apple.fairplayd.A2`。本机 IO8 也观察到该服务退出并每 10 秒重启。该实现提供可测试的策略先例，但记录没有证明禁用 FairPlay 单独解决了 QueryType。
+- [UniXNU-qemu](https://github.com/xVanTuring/UniXNU-qemu/blob/97b75b1f63c6b7e895cd7646029db741d5fe5488/README.md) 记录 lockdownd 无超时地等待 MIG 1203，怀疑服务器是缺少内核扩展的 FairPlay 服务。它没有提供已验证的修复；本机仅有 BSD 调用跟踪，尚未确认等待的是同一个 Mach 请求。
+- [SnapQCC2072](https://github.com/Snapintosh/SnapQCC2072/tree/244d5c7f4117bf42c5b1276a23d5b53aecff2895) 的扫描/连接实现使用不同芯片及平台，未找到可直接移植到 Peach 冷启动校准的修复。同机型 pagani-linux 仍有 bring-up 假设；其空 M3 路径与本机 Android 的 M3 加载记录不一致，因此未照搬。
+- [OnePlus CNSS2 QMI](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/6a196f79/vendor/qcom/opensource/wlan/platform/cnss2/qmi.c) 在 SMMU stage-1 开启时通过 `ddr_range` 上报 IOVA 范围。本机采用 bypass 和独立 DMA 池；IO9 将同一协议字段适配为实际总线地址和池长度。这是针对主机内存传输故障的候选，尚未证明缺少该字段就是根因。
+
+只读核对 Android 当前 ODM 的 `peach/bdwlan.elf` 和 `regdb.bin`，它们与既有 Data 输入哈希一致。没有用 modem 目录中尺寸不同的同名板级文件替换 ODM 输入。对原机 `amss20.bin` 的 Hexagon 反汇编显示，IO8 的 `0x1a9046c:0x1a90c80` 断言位于一次 52 字节 ELF 头传输：调用 `0x1222f28` 返回非零后触发第 192 行断言，返回值写到 `0x1b327bc`。这支持继续检查主机内存传输；目前不能据此断定 RF 校准算法出错。固件和诊断字符串表只保留在私有输出目录。
+
+Wi-Fi 在 HOST_CAP TLV `0x1f` 中上报 `gDma->bus` / `gDma->bytes`，并补齐上游描述符缺失的两个 u64 嵌套编码项；剩余两个范围为零。`nw_board_dma_range` 的默认弱实现不上报范围，只有 Peach 使用这条路径。保持 M3、AUX、天线兼容、校准、板级数据和电源时序的原设置。日志新增 `peach: host DDR start ... size ...`。
+
+USB 新增 `phone-usb-launch-policy.patch`，只在 `pagani-usb=1` 且既有 GPU addon 启动准备流程开启时运行。它在 launchd 之前读取 RAM Data 的 XML `disabled.plist`，保留原条目并禁用 `com.apple.fairplayd.A2`，写入临时文件并同步后原子替换。未知格式、超长输入或 I/O 失败保留原文件，并打印 `usbmux: FairPlay launch policy status ...`。此策略抑制当前无法正常运行的 FairPlay 服务；它没有实现 FairPlay/DRM，依赖该服务的功能仍不可用。
+
+主机验证：WCN7850 加 22 个 Peach 完整栈场景通过 ASan/UBSan，检查 host capability 的实际编码及三个范围槽；USB 策略测试覆盖门控、保留其他键、重复应用、格式/容量拒绝，以及读、写、替换失败。命令为 `bash tools/peach-sim.sh out/sim-io9` 和 `ASAN_OPTIONS=detect_leaks=0 python3 scripts/test-usb-launch-policy.py`。首次完整编译发现 XNU 不提供 libc 的 `strstr`；改用内核的 `strnstr` 并重新通过策略测试，失败缓存已清理。随后对中间内核做符号检查，发现协议栈命名空间规则把新回调变为 `_nwk_nw_board_dma_range`，导致板级强实现未被调用；已将回调加入 `KEEP` 和强符号要求，并增加拒绝重命名板级回调的归档检查，重新构建。中间镜像未用于手机。最终构建和读回结果如下。此次没有启动手机、刷写分区或推送代码。
+
+
+最终完整 ARM64 内核和预链接通过，日志 `/mnt/wsl/unixnu-build/artifacts/logs/usb-wifi-io9-20261116-final.log`，内核 SHA-256 `c11ab0631162e2495ce7df9e8a08b49dc75c1338b647fe2bdebad9a972162311`。实际 `ath12k_qmi.nwk.o` 引用 `_nw_board_dma_range`，最终内核仅有一个同名强实现，且没有 `_nwk_nw_board_dma_range`。板级归档的符号检查也通过。此检查覆盖主机模拟没有运行的命名空间和链接步骤。
+
+最终镜像为 `out/oneplus13t/boot/metal-main-local-io9-20261116/boot.img`，102,182,912 字节，SHA-256 `f9ae8fed8619e6bec1ffa0146d019ad527bdffd978803da92fad85bb9a2ca71c`。中间镜像已替换，IO8 对照镜像保留。Run 42 Data/trust、UUID `E88AC71F-AF0E-485A-9077-4F7D81E3DC45`、已测 UEFI/DTB 和候选启动参数保持一致；检查额外确认 `sheng-gpu-addon=1`，使启动策略调用所在流程生效。FAT 内核/Data/trust 回读、wlan ADT、启动参数和 Android v4 容器回读通过，记录在镜像旁的 `packaging.log`。源码快照 v35 保存七仓库源码，不含原机固件或运行日志。
+
+下一轮临时启动后，先确认 `FairPlay launch policy status 0` 和 `peach: host DDR start 0xc0000000 size 0x3000000`，再测试 USBMux QueryType、Trust，以及 Wi-Fi 开关、扫描和连接。仍需观察校准完成与任务模式是否建立。构建交付时 IO9 尚未实机启动；后续测试见下节。FairPlay 本身未实现，其依赖功能也不在本轮修复范围。
+
+
+<a id="io9-device-20261116"></a>
+### IO9 临时启动（2026-11-16 至 17 日）
+
+用户确认 Fastboot 已连接并允许测试后，23:58:54（Asia/Shanghai）重新核对最终 IO9 的 102,182,912 字节和 SHA-256 `f9ae8fed8619e6bec1ffa0146d019ad527bdffd978803da92fad85bb9a2ca71c`，以及设备 `3B15BB01BAT00000`、`product=sun`、`is-userspace=no`。临时 `fastboot boot` 的 Sending 2.335 秒、Booting 0.336 秒均 OKAY，总耗时 3.108 秒，退出码 0。没有刷写分区镜像。日志为镜像目录的 `fastboot-boot-20261116-235854.log`。
+
+23:59:59 开始的首次 Windows 检查没有发现 Apple USB 设备，Apple Mobile Device Service 为 Running，USBMux DeviceList 为空；尚未建立 lockdown 连接或发送 QueryType。日志为 `usb-check-20261117-000016.log`。这是启动过渡期结果，桌面、Wi-Fi 和后续 USB 状态待确认。
+
+
+00:01:36 的复查发现 `05AC:12AB`，Windows 的 Apple USB Composite Device 和 USB Device 状态均为 OK。USBMux 按预期 UUID 发现 DeviceID 17，连接 lockdown 端口 62078 返回 0；QueryType 首次返回 `Type=com.apple.mobile.lockdown`。这确认 IO9 本次启动已越过 IO7/IO8 的查询超时，尚不能据此认定 Trust 配对或文件传输可用。日志为 `usb-recheck-20261117-000151.log`。继续只读查询基本系统字段；Wi-Fi 和手机端界面等待观察。
+
+
+00:02:35 再次建立独立 USBMux 连接，QueryType 仍成功；随后连续 GetValue 返回 `ProductVersion=17.7.11`、`BuildVersion=21H461`、`ProductType=iPad7,1`。`ActivationState` 返回明确的 `GetProhibited`，未读取到激活状态。没有发送 Pair/StartSession 或改写设置。日志为 `usb-values-20261117-000251.log`。两次独立连接及连续请求说明本次启动的 lockdown 查询路径已恢复；Trust 配对、文件传输和 Wi-Fi 仍未完成验证，桌面状态等待用户确认。
+
+
+### IO9 爱思超时与连接稳定性复查（2026-11-17）
+
+用户随后反馈：爱思助手读取信息提示连接设备超时，Wi-Fi 仍无法开启；手机仍运行 IO9，未出现“信任此电脑”。用户还观察到设备管理器中的 Apple USB Device/Composite Device 反复出现、消失。此前 QueryType/GetValue 成功只证明基本请求曾经可用，不能代表爱思配对和持续连接已经通过。
+
+00:16:20 的主机检查没有发现目标 USB 设备，标准 Apple Lockdown 目录下也没有该 UUID 的配对记录；未读取其他设备记录或任何私钥。00:17:40 重新出现 DeviceID 32，QueryType 和无 Key 的 GetValue 成功，返回公开属性字典；探针仅保存键名。00:19:16 再次没有目标设备。00:20:26 快速探针捕获 DeviceID 37，QueryType 及配对前的 `DevicePublicKey` 查询成功，后者返回 data 类型、596 个编码字符，仅记录类型/长度，没有保存内容。对应日志为镜像目录下的 `i4-state-20261117-001635.log`、`i4-query-20261117-001755.log`、`i4-public-key-20261117-001929.log` 和 `i4-public-key-retry-20261117-002025.log`。
+
+这些结果确认存在反复断开/重枚举，且连接窗口内公开属性与公钥查询可用。爱思自身具体在哪个请求中断尚未捕获；没有发出 Pair、StartSession 或修改设置。标准 lockdown 将查询、配对、会话和启动服务分成独立操作，可参考 [libimobiledevice 接口](https://docs.libimobiledevice.org/libimobiledevice/latest/lockdown_8h.html)。本次公钥查询成功也不足以证明 Trust 流程正常。
+
+Wi-Fi 的 DMA 范围候选没有恢复用户可见功能；需要导出 IO9 本轮日志确认新范围声明是否生效，以及固件是否仍在相同地址断言。此时尚未读取本轮手机侧日志，不能沿用 IO8 的断言作为 IO9 已确认根因。
+
+
+00:21:31 起只订阅 USBMux Listen 事件 40 秒，收到初始 `Attached DeviceID=37`，这段窗口没有新的 Detached/Attached。日志为 `usb-events-20261117-002211.log`。因此不把重枚举描述为持续或固定周期故障；触发条件可能与主机访问、设备状态或物理链路有关，仍需本轮手机日志定位。电脑侧未对手机发起配对、重置或设置改动，下一步等待返回 Android 后读取持久化日志。
+
+
+<a id="io9-log-20261117"></a>
+### IO9 日志：DDR 范围断言与 USB 线缆状态切换（2026-11-17）
+
+用户回到 Android 后，核对 ADB 序列号、PKX110、normal boot、root 权限及 `unixnu` 分区几何，复用 `read-recovery-ufslog.py` 的只读采集函数，读取末尾 33,554,432 字节到 `out/oneplus13t/logs/ufslog-io9-20261117.bin`。离线命令为 `python3 ../UniXNU-OnePlus13T-reference/tools/gpu-test-loop/read-ufslog.py --from-file out/oneplus13t/logs/ufslog-io9-20261117.bin --no-export --label io9-20261117 --runs out/oneplus13t/logs/decoded`，输出目录为 `20261117-002532-io9-20261117/`。本次没有写入手机。
+
+boot_id 为 `0x87af7464`，ramoops run 为 `0xbb219083`；511 轮、73 个有效槽、0 次写入错误。23,062 条恢复记录全部通过 CRC，但序号 362、370 至 376 共八条缺失，不能称为序号完整。最后记录在 1427.195 秒。decoder 缺少同次 RAM 对照而给出通用旧日志提示；本次 run 与 IO8 不同，且包含 IO9 新增的实际 DDR 范围输出。
+
+Wi-Fi 在 38.796 秒打印 `peach: host DDR start 0xc0000000 size 0x3000000`（`merged.log:2625`），38.950 秒进入 RDDM。故障文本为 `Asserted in:0x189d180:0x1a94f48, line#3142`（`merged.log:2654`），不同于 IO8 校准后的第 192 行。此次没有进入 antenna/CAL_REPORT 流程，不能将新断言解释为已通过原有失败点。
+
+对相同原机 `amss20.bin` 的 Hexagon 指令核查显示，`0x189d128` 起遍历三个范围槽，跳过 start 或 size 为零的项，在 `r19:18` 中计算最大 `start + size`。`0x189d164` 将比较值置为 `0x00000000b0010000`，`0x189d16c` 比较上界；不相等时以 `0xc46`（3142）调用断言函数，返回地址正是 `0x189d180`。IO9 的上界是 `0xc3000000`，因此新增范围与这版固件的固定检查冲突。精确反汇编保存为解码目录的 `firmware-ddr-assert-disasm.txt`。这是 IO9 引入的更早阻断；IO8 的 ELF 头传输失败仍未解决。后续应先撤回 bypass 模式下的范围声明，再依据真实 SMMU/IOVA 映射处理旧失败，不能仅伪造一个符合断言的范围。原厂 CNSS2 仅在 SMMU stage-1 启用时发送该字段，现有 bypass 适配不成立。
+
+USB 共记录 23 次连接状态转换（含初次连接）、22 次断开状态转换，最终 on/off 为 23/22。第一次断开在 306.279 秒，最后一次在 1407.905 秒；每次均先出现 `stage=14 detail=0`，随后进入调用 `cableDisconnect()` 后的 stage 12，再重新连接。可见的断开快照含 PMIC `rt=0x01` 或 `0x04`；常见连接值为 `0x11`，也出现 `0x18`、`0x13`。读失败以 cable=-1 标记且保留 previous，不直接触发断开。日志证明断开由线缆状态判断路径发起，不能证明实际发生了 22 次物理拔线。
+
+`PaganiUsb.cpp` 每 250 ms 读取 PMIC 0x729 的 0x10，按 `(rt & 0x14) == 0x10` 分类；单次结果变化即进入切换，没有连续样本确认。当前 `sheng-log=1`、日志周期 3000 ms，使 `UsbLogHold.begin()` 在调用连接/断开前等待 3500 + 1000 ms；等待后仍沿用旧采样。多数日志也显示断开决定与下一次连接决定相隔约 4.76 秒。此时延会放大短暂异常并延后状态处理，符合主机重枚举现象；真实 VBUS/PD 波动、采样问题或物理链路因素仍需区分。没有证据把全部掉线归因于爱思，也未捕获爱思具体失败的请求。检查过电池线程的共享 observer 可能性：本次 mode=1、pmic survey=1，`pagani_battery_mode_pmic(1)` 返回 0，未开启重复 charger observer 读，不能将它认作本轮冲突来源。
+
+lockdownd 记录达到 512 条上限：256 对调用全部有返回，均 `err=0`，45.799 秒打印 `syscall trace limit reached`。与 IO8 不同，本轮包含 socket/bind/listen/accept 等调用，和主机基础查询成功一致；跟踪在后续爱思测试前已结束，不能据此判断配对是否成功。恢复日志未保留 `FairPlay launch policy status`，也未见 `fairplayd.A2` 启动/退出循环；后者与候选策略一致，但不能替代缺失的状态返回值。
+
+本轮完成只读采集、断言/调用路径分析和记录更新，没有修改驱动、重建镜像或推送代码。IO9 保留为本次失败证据；USB 稳定性、Trust/爱思及 Wi-Fi 均未通过功能验证。
+
+
+<a id="combined-io10"></a>
+### IO10：撤回不兼容范围，确认线缆状态后切换（2026-11-17）
+
+根据 IO9 日志修正两处已确认的代码问题，目标仍为 PKX110、iPadOS 17.7.11 / 21H461。按用户要求，本轮完成主机回归、构建和打包，手机测试留待用户有时间时进行。
+
+Wi-Fi 删除 IO9 的 HOST_CAP DDR 范围发送、嵌套描述符和只服务于它的 `nw_board_dma_range` 回调，同时清理声明、弱默认、板级实现、构建导出要求和模拟桩。保留已有 `nw_board_option` 命名空间检查。Peach 和 WCN7850 完整栈回归检查 `ddr_range_valid` 未置位，防止把 bypass 物理内存池再当作 stage-1 IOVA 范围发送。此修改撤回导致第 3142 行断言的新增行为；IO8 的 ELF 头传输失败仍未解决，不能承诺 Wi-Fi 可用。
+
+USB 使用同一现有 250 ms 轮询，要求连续三个有效且一致的采样才调用 cableConnect/cableDisconnect。反向采样或读失败清空待确认计数，已确认的连接状态保持；最早在首个新状态样本约 500 ms 后切换，实际还受线程调度影响。初始化阶段继续使用 UFS 日志保护；日常线缆通知移除 `LogHold` 的 4.5 秒等待，第三个采样确认后直接执行通知，避免沿用等待前的状态。既有快照增加 `stable`，区分原始采样 `cable` 与已接受状态。没有更改 PMIC 写入、电源/PD策略、USB ABI 或原有错误返回。
+
+主机回归：`ASAN_OPTIONS=detect_leaks=0 python3 drivers/PaganiUsb/Test/check-pagani-usb-host.py` 通过 ASan/UBSan，覆盖孤立/交替读数、连续两次异常后恢复、读失败打断确认、稳定拔插和初始无连接；同时保留时钟、PHY、复位、VBUS、SMMU 所有权与日志保护检查。`bash tools/peach-sim.sh out/sim-io10` 在隔离构建环境通过 WCN7850 加 22 个 Peach 场景，日志 `/mnt/wsl/unixnu-build/artifacts/logs/wifi-io10-sim.log`。实际内核使用同样的 CableState 实现；源码检查限制 worker 只保留启动等待和 250 ms 轮询，不再引入 LogHold。
+
+完整 ARM64 内核构建和预链接通过，使用既有六线程、80 GB 限制的隔离环境，日志 `/mnt/wsl/unixnu-build/artifacts/logs/usb-wifi-io10-20261117.log`。最终内核 SHA-256 为 `6fafbcbff1b91d4ef284efecd83cd4a52c11225591e2ad80c42fdadcf2d886d0`。九个变更源码文件与隔离构建输入逐字节一致，候选 `.config` 与 IO9 一致；最终内核含新 `stable` 快照格式，已无 DDR 输出/回调，并保留唯一的板级 option 回调。USB 原始 21H461 ABI 检查通过。
+
+镜像保存为 `out/oneplus13t/boot/metal-main-local-io10-20261117/boot.img`，102,178,816 字节，SHA-256 `f46c8e9553ee8d286b04ec342b3f02edb7e5092b7269298def00c283ec586a7e`。Run 42 Data/trust 和 UUID、UEFI/DTB、GPU 与其他候选参数沿用 IO9。FAT 内核/Data/trust 逐字节读回、wlan ADT、启动参数、已测 UEFI/DTB 和完整 Android v4 容器读回全部通过，结果在镜像旁的 `packaging.log`。源码快照为 `.ci-inputs/oneplus13t-integrated-sources-20261117-v36.tar.gz`，包含七仓库源码，不含原机固件或运行日志。旧镜像保留。
+
+本轮没有操作手机、提交或推送代码。IO10 的主机回归、编译及打包已完成；稳定 USB、实际拔插、Trust/爱思和 Wi-Fi 均等待用户安排实测。仍需处理 IO8 的 ELF 传输失败，并区分 PMIC 状态变化的硬件与读取来源。
+
+
+<a id="io10-device-20261117"></a>
+### IO10 临时启动与连续 USB 查询（2026-11-17）
+
+用户确认 Fastboot 已连接并允许测试后，00:56:22（Asia/Shanghai）重新核对最终 IO10 的 102,178,816 字节及 SHA-256 `f46c8e9553ee8d286b04ec342b3f02edb7e5092b7269298def00c283ec586a7e`，并核对序列号 `3B15BB01BAT00000`、`product=sun`、`is-userspace=no`。一次临时 `fastboot boot` 的 Sending 2.348 秒、Booting 0.337 秒均 OKAY，总耗时 3.054 秒，00:56:25 完成。没有刷写分区镜像，日志为镜像目录的 `fastboot-boot-20261117-005622.log`。
+
+00:57:47 的只读检查发现 `05AC:12AB` 和运行中的 Apple Mobile Device Service，USBMux 发现预期 UUID 对应的 DeviceID 1。连接端口 62078 返回 0，QueryType 返回 `com.apple.mobile.lockdown`；连续 GetValue 读回 `17.7.11 / 21H461 / iPad7,1`。ActivationState 返回明确的 `GetProhibited`，未读取到激活状态。日志为 `usb-values-20261117-005746.log`。
+
+00:59:00 开始的第二次检查确认 Apple USB Composite Device 和 USB Device 均为 OK，仍为 DeviceID 1。重新建立独立 USBMux/lockdown 连接并成功 QueryType 后，在同一连接上每五秒读取 ProductVersion，共 12 次，全部返回 17.7.11。首个响应为 00:59:15.661，最后为 01:00:10.781，相隔约 55.12 秒，没有超时或重建连接。日志为 `usb-continuous-20261117-005900.log`。
+
+并行 USBMux Listen 从 00:57:29 持续到 01:00:29，00:57:57.705 收到唯一一次 `Attached DeviceID=1`，随后约 151.58 秒没有 Detached 或新的 Attached。日志为 `usb-events-20261117-005728.log`。这是三分钟监听窗口内的有限稳定性证据，不能推断长期稳定或实际拔插行为已经通过；IO9 也曾有较短的无掉线窗口。
+
+未发送 Pair、StartSession 或修改手机设置。本轮电脑侧确认两次独立 QueryType、基本字段和同一连接的 12 次持续查询成功。手机桌面、Wi-Fi 开关/扫描、Trust 及爱思表现仍等待用户反馈；尚未采集本次手机侧日志，不能确认 Wi-Fi 第 3142 行断言已在实机消失，或原有 ELF 传输失败已解决。
+
+
+<a id="io10-peer-research-20261117"></a>
+### IO10 用户反馈与其他设备排查过程（2026-11-17）
+
+用户确认 IO10 仍没有信任弹窗，爱思在插线后显示连接设备中，最终超时；Wi-Fi 仍无法启动。此前基础查询及短时连接监听通过的结论保留，完整配对和联网仍失败。本轮按用户要求查询公开仓库，没有启动手机、修改驱动、重建镜像或推送；IO10 手机侧日志尚待回到 Android 后导出。
+
+通过 GitHub API 核对仓库 HEAD，并读取固定版本的原始文档和相关源码。主要结果：
+
+- **小米 Pad 6S Pro / sheng，USB 已实机配对。** [porting.toml，0eea3a2](https://github.com/UniXNU/UniXNU-sheng/blob/0eea3a200aa426ab282b61a956c8013deb74b68a/porting.toml) 的 usb evidence 记录屏幕接受 Trust、Mac 的 AMDeviceValidatePairing 和 AMDeviceStartSession 成功；对应 QcomDwc3 为 iPadOS 27 / 24A446。其排查指出 SpringBoard 的 BaseBoard 检查会比较通知发起进程可执行文件与 `/System` 的 `statfs.f_fsid`。SystemOS union 的编号不同会造成无弹窗的 UserDeniedPairing；还需要与机型匹配的 chip-id/board-id/security-domain，以及锁状态 3。我们的身份和锁状态配置已有对应设置，但此前只改 statfs 编号的补丁与 IO6 SpringBoard 循环有关，不能直接重新启用。当前仍未捕获 IO10 的 Pair 返回值，不能把该案例当作本机根因已经确认。
+- **Galaxy Tab S7+ / gts7xlwifi，与本机同为 17.7.11 / 21H461。** [usb-plan.md §4.5，88b34f9](https://github.com/rui12366B/UniXNU-gts7xlwifi/blob/88b34f97100a01aab4ea6b86dc9c748b2114c382/docs/usb-plan.md#45-main7-result-and-step-3-pairing-prep-2026-11-11) 记录枚举与 QueryType/GetValue 成功，并准备机型身份、MG 缓存重建、可选 `t970-fsid=1` 和 `aks-sls=3`。这些配对改动在文中仍是 Prepared，未记录配对成功；其 fsid 补丁同样只改 statfs，不能证明解决了本机文件身份往返问题。
+- **realme RMX3551，原生 lockdownd 曾卡住。** [services140](https://github.com/Axiang-dev/UniXNU-rmx3551/blob/de4d4e1557eef3e16fe1f70cfec641979131f440/migration/ipados18/services140-native-lockdown-audio-volume.md) 先把 daemon 修正到 root/wheel，但 QueryType 仍超时。[services141](https://github.com/Axiang-dev/UniXNU-rmx3551/blob/de4d4e1557eef3e16fe1f70cfec641979131f440/migration/ipados18/services141-native-usb-pcm.md) 根据 Data 日志定位到 UseRaptorCerts 后的可选 FairPlay/CESM 硬件初始化，对特定 22H374 二进制作本机适配，之后真实 QueryType/GetValue 成功；Finder 完整配对仍未证实。我们的 IO10 已越过基础查询阶段，该二进制修改也不适用于 21H461，不能直接移植。
+- **小米 Pad 8 Pro / piano，与本机同为 SM8750、Peach/WCN7860（17cb:110e），已有实际联网记录。** [README，d4a2920](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/d4a292050cf8085915854ebeb244c177d7ed6316/README.md) 记录 WPA2、DHCP、DNS、HTTPS、睡眠和固件崩溃后的重连；macOS 菜单联网仍有缺口。[wifi.md](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/d4a292050cf8085915854ebeb244c177d7ed6316/docs/drivers/wifi.md) 逐轮记录 BHI 拒绝、进入 mission mode 后 RDDM、QRTR 接收环及 RESUME_TX 错误、扫描断言和接收缓冲不足的排查。成功启动采用 32 位 IOVA 窗口、完整预启动步骤，并把同步日志移出固件启动线程；其文档以三次启动说明长日志阻塞消除后不再出现原先约两秒内的 RDDM。后续 line 488 的扫描断言与本机 IO8 的 line 192 ELF 传输断言不同。
+
+直接核对 piano 的 [WifiWlfw.h](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/d4a292050cf8085915854ebeb244c177d7ed6316/package/PianoWifi/WifiWlfw.h)：它按 regdb、BDF、M3/PHY、AUX、QDSS、FW_READY 顺序推进，M3/AUX 使用固件可达窗口中的地址；host-cap 不发送 DDR range，也没有我们的 CAL_REPORT + mode 7 校准阶段。它使用的固件和板级文件与 13T 不同，不能据此直接跳过本机校准、复制能力位或替换固件。该实现比不同芯片的 QCC2072 更适合作底层顺序和 DMA 证据的对照。
+
+另检查了 RetroidPocket/Armada 的 DDR range 与 cold-boot 补丁。其 [814e706](https://github.com/RetroidPocket/linux/commit/814e706988b98ca39714133980021b39ae3f7403) 明确用于 WPSS/icnss2，结合实际 IOVA 和固定 MSA 区，并含 GPIO 中断配置；不能作为把普通 bypass DMA 池再次声明成 DDR range 的依据。
+
+下一次取到 IO10 日志后，先确认 USB 是否还重枚举、Pair 是否到达通知/锁状态检查，以及 Wi-Fi 是否回到原来的 ELF 传输断言；再针对文件身份一致性与 piano 的 M3/AUX 地址、启动时序作最小差异验证。当前只确定了可借鉴的实现与排查路径，未确认这两项故障已修复。
+
+
+<a id="io10-log-20261117"></a>
+### IO10 Android 日志导出与故障核对（2026-11-17）
+
+用户确认 Android 已连接后，ADB 核对 PKX110、normal boot 和既定序列号，复用 `scripts/read-recovery-ufslog.py` 的 `collect`，只以 `su -c` 包装读取回调。分区几何检查通过，完整 33,554,432 字节保存到 `out/oneplus13t/logs/ufslog-io10-20261117.bin`；手机没有写入。解码命令为 `python3 ../UniXNU-OnePlus13T-reference/tools/gpu-test-loop/read-ufslog.py --from-file out/oneplus13t/logs/ufslog-io10-20261117.bin --no-export --label io10-20261117 --runs out/oneplus13t/logs/decoded`，结果位于 `out/oneplus13t/logs/decoded/20261117-012050-io10-20261117/`。
+
+日志 boot_id `0x1d28227f2`、run_id `0x1e7df7f6`，356 轮、86 个有效槽、0 写入错误，24,736 条记录全部通过 CRC；序号 1–24,771 中缺少 35 条（363、371–404）。最后记录为启动后 1022.950 秒。仅从 UFS 文件解码时，工具因没有另一个 ramoops 来源可比较而给出通用的 freshness unknown；本次记录的运行 ID 不同于 IO9，启动参数对应 IO10，USB 行包含该版新增的 `stable=` 字段。
+
+Wi-Fi 的过程明确复现 IO8 原有故障：38.783 秒进入 mission mode，38.863 秒加载 290,816 字节的 `phy_ucode20.elf`，38.866 秒加载 61,440 字节 AUX。AUX 返回 90、天线切换返回 94 后，CAL_REPORT 在 38.874 秒成功；39.034 秒进入 RDDM，dump 指出 `cmnos_assert_patched.c:604`、`0x1a9046c:0x1a90c80, line#192`。48.873 秒 mode 7 超时（-110）。未见 IO9 的 host DDR 声明或 line 3142 断言，说明撤回消除了该新增阻断，但原有 ELF 传输失败仍在，扫描/BSS/帧计数仍为 0。崩溃时 PCIe AER 的 UE/CE 与 SMMU GFSR 为 0，不能由此证明固件读取的全部内存映射正确。
+
+USB 初次连接为 45.774 秒；确认断开分别在 394.904、753.294、802.495、946.327 秒，前三次随后在 398.678、758.320、807.272 秒重连，断开间隔分别为 3.774、5.026、4.777 秒，最后一次持续到日志结束。用户已确认期间有手动拔插，未给出具体次数和时刻，不能把这四次都归为驱动自发掉线。`rt=1/cable=0/stable=1` 等短暂读数没有立即切换；读取失败也保持已确认状态。stage 14 到断开完成约 9–10 ms，连接完成约 0–2 ms，旧的 4.5 秒通知等待确已消失。三次采样过滤和去掉等待已在本机执行，但不能据此宣布配对正常。
+
+四段 AppleUSBDeviceMux 统计分别为读/写 99/59、38/22、37/23、37/22，各段报告 0 读写错误、0 short packets、0 duplicates。lockdownd（pid 70）启动后，现有跟踪记录 256 对完整 BSD 调用，返回错误码全为 0；512 条上限于 49.298 秒达到，之后不再记录。因此日志没有覆盖稍后爱思配对的详细调用，也没有 Pair 的返回状态或 SpringBoard 通知校验结果。无信任弹窗的根因仍待针对配对阶段取证，sheng 的 fsid 案例目前只是有依据的候选。
+
+下一步应把有限诊断集中到实际配对请求和通知/文件身份检查，并在 Wi-Fi 的 M3/ELF 传输处记录源地址、范围和返回状态，对照上述 piano 的已验证底层流程。不能仅增加一次启动内的普通 syscall 日志总量，也不能直接恢复导致过桌面回归的 statfs 补丁。本轮没有代码改动或新镜像。
+
+
+<a id="combined-io11"></a>
+### IO11：Peach 地址映射候选与配对阶段诊断（2026-11-17）
+
+用户要求继续推进修复，并把手机测试留到明日或之后手动进行。本轮完成代码、主机回归、内核和镜像，不操作手机、不提交或推送。设备与 ABI 仍为 PKX110 / SM8750、iPadOS 17.7.11 / 21H461。
+
+Wi-Fi 对照 [piano 的 WifiSmmuWindow.h，d4a2920](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/d4a292050cf8085915854ebeb244c177d7ed6316/package/PianoWifi/WifiSmmuWindow.h)，把原来的 48 MiB 物理池 `0xc0000000..0xc3000000` 映射到设备地址 `0x20000000..0x23000000`。`WifiSmmuWindow.h` 保留来源及许可，使用 4 KiB 页表、2 MiB 块和非缓存页表遍历；在共享 AppsSmmuLock 下仅接管 Wi-Fi 的精确 SID 0x1401，避开其他流占用的 context bank。编程前关闭该 PCIe 端点 bus mastering，确认页表、寄存器及 TLB 同步后才恢复；范围、重叠、重复/掩码流和读回失败均阻止继续启动。原来的物理池、固件、校准策略和其他外设映射保持。
+
+MHI、QMI 和 M3 分配统一使用新的设备地址。M3 请求增加现有 DMA 同步调用及地址/长度记录；HOST_CAP DDR range 继续缺省，与 piano 成功路径一致，未恢复 IO9 的错误声明。原有 line-192 断言与该地址映射差异的因果关系仍是待验证假设。Metal 配置把 `pagani-wifi-log=7` 改为 `15`，开启已有的 RDDM 二进制导出；若再次崩溃，可从既定 UFS 日志导出区取回段表及内存段，继续核对固件传输返回状态。下次解码应保留 export，不能沿用只取文本的 `--no-export`。
+
+USB 保留 IO10 防抖和 FairPlay 启动策略。旧的 512 条普通 BSD 调用额度在启动 49.298 秒耗尽，IO11 改为每 30 秒最多 64 条针对性记录：lockdownd 的固定 XML Request/Error 名称、连接错误，以及 lockdownd/SpringBoard 对 `/System` 和 `/usr/libexec/lockdownd` 查询的卷号。每次读取最多检查 32 KiB，跨内部扫描块保留重叠；只输出固定白名单名称，不输出任意请求内容、证书或配对密钥。二进制 plist 仅记格式标志，跨多次 syscall 的碎片和加密后的内容不作重组或解析。跟踪不改 syscall 参数、返回值、卷号或信任决定。USB 此轮完成诊断缺口修正，尚未形成可验证的 Trust/爱思功能修复；需要下一次实际配对请求确定停点。
+
+验证结果：
+
+- `test-usb-service-trace.py`：固定名称、帧头/扫描边界、复制失败、相关卷号、额度恢复和参数不变检查通过；`test-usb-launch-policy.py`、`test-mobile-services.py`、`test-metal-profile.py` 通过，日志 `/mnt/wsl/unixnu-build/artifacts/logs/wifi-usb-io11-host.log`。
+- `CC=clang-21 CXX=clang++-21 ASAN_OPTIONS=detect_leaks=0 python3 Test/check-pagani-wifi-host.py --sm8750-kit ...`：16 个主机测试程序通过，包括 SMMU 窗口、边界/接管/故障路径、UFS/USB 流保留、MHI、RDDM、原生 station/supplicant，以及 WCN7850 + 22 个 Peach 完整栈场景。日志 `/mnt/wsl/unixnu-build/artifacts/logs/wifi-io11-host-final.log`。首次默认 GCC 在未改动的 MHI 测试触发 stringop-overflow 编译诊断；改用生产 Clang 后，旧固件缓存测试在退出时报告未释放缓存。最终关闭 LeakSanitizer 退出检查，ASan 越界及 UBSan 检查保持；未改动这些无关测试或固件缓存逻辑。
+- `/mnt/wsl/unixnu-build/workspace/enter-build python3 /mnt/wsl/unixnu-build/workspace/build-guard.py usb-wifi-io11-20261117.log`：完整 ARM64 内核与预链接退出码 0。内核 128,851,968 字节，SHA-256 `48e38bb1486d38eda077247577f8e07add42fad1988063d0c17c5b3c71f34bfe`；实际二进制包含映射、M3、配对记录和 FairPlay 策略标记，缺少 IO9 DDR 声明标记。
+- 使用原有打包流程生成 [IO11 boot.img](out/oneplus13t/boot/metal-main-local-io11-20261117/boot.img)，102,182,912 字节，SHA-256 `e180dafb8ac0e95d236b52deeec8a8a0f4e615da283b2000bc970abe4a4f260d`。Run 42 Data/trust、UUID、UEFI/DTB 和 GPU 配置保持配套；FAT 内实际文件、ADT/参数及 Android v4 容器完整读回通过。`boot.json` 和 `packaging.log` 位于同目录。
+
+源码保持在设备基线 `a84204eccb9b183945072e1b9b63de36c8495097` 上的本地改动，归档为 `.ci-inputs/oneplus13t-integrated-sources-20261117-v37.tar.gz`；基线提交本身不包含这些改动。IO10 和更早镜像保留。IO11 尚未临时启动；首轮实测需要确认桌面/UFS、SMMU 新窗口、Wi-Fi 是否越过 ELF 传输断言，以及真实 Pair 的返回状态与信任弹窗。
