@@ -361,7 +361,7 @@ def check_wiring(dtb, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernelcache', type=Path, required=True)
-    parser.add_argument('--dtb', type=Path, help='also check button and touch wiring against the captured PKX110 FDT')
+    parser.add_argument('--dtb', type=Path, help='override the captured PKX110 FDT (defaults to device/sysinfo/live.dtb when present)')
     parser.add_argument('--device', type=Path, default=os.environ.get('UNIXNU_DEVICE'),
                         required='UNIXNU_DEVICE' not in os.environ)
     args = parser.parse_args()
@@ -375,6 +375,8 @@ def main():
     if hashlib.sha256(donor).hexdigest() != DONOR_SHA256:
         parser.error('expected the decompressed n841ap 22H384 kernelcache')
     device = args.device.resolve()
+    captured = args.dtb if args.dtb is not None else device / 'sysinfo/live.dtb'
+    wiring = check_wiring(captured, device) if args.dtb is not None or captured.exists() else None
     inputs = TREE / 'drivers/PaganiInput'
     hid = pinned_source('IOHIDFamily', HID_REV)
     graphics = pinned_source('IOGraphics', GRAPHICS_REV)
@@ -426,8 +428,8 @@ def main():
                       touch_contacts=10, touch_report_bytes=62, buttons_report_bytes=2,
                       touch_event_driver=keyboard['IOClass'], touch_contact_subsets=1024,
                       hardware_tested=False)
-        if args.dtb:
-            result['button_wiring'], result['touch_wiring'] = check_wiring(args.dtb, device)
+        if wiring is not None:
+            result['button_wiring'], result['touch_wiring'] = wiring
         temp_report = work / 'hid-abi.json'
         temp_report.write_text(json.dumps(result, indent=2) + '\n')
         archive.replace(output / archive.name)
