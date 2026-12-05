@@ -12,3 +12,36 @@
  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
  #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
  /* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -580,6 +580,19 @@
+ 	add		x0, x0, x1							// base is kernel link address + slide
+
+ Lkernelcache_base_found:
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_16K_PG__
++	// The loader owns whole L2 blocks. The first Mach-O segment may begin
++	// partway into one. Count from that block's base through the window end.
++	orr		x18, x22, x23
++	orr		x18, x18, x24
++	tst		x18, #ARM_TT_L2_OFFMASK
++	b.ne	Lbootstrap_window_invalid
++	subs	x18, x0, x23
++	b.lo	Lbootstrap_window_invalid
++	cmp		x18, x24
++	b.hs	Lbootstrap_window_invalid
++	bic		x0, x0, #ARM_TT_L2_OFFMASK
++#endif
+ 	/*
+ 	 * Adjust physical and virtual base addresses to account for physical
+ 	 * memory preceeding xnu Mach-O header
+@@ -629,6 +642,10 @@
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+
+ 	b Lbootstrap_tables_ready
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_16K_PG__
++Lbootstrap_window_invalid:
++	b Lbootstrap_window_invalid
++#endif
+ Lbootstrap_tables_exhausted:
+ 	// MMU is still off. Stop with the offending cursor/end preserved for
+ 	// the early debugger rather than corrupting memory or forging a map.
