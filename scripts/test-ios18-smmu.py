@@ -76,7 +76,18 @@ def check_handoff(nodes, stock):
             assert cells(target['interrupts']) == tuple(source.cells('interrupts'))
     assert cells(group['iommus']) == (cells(smmu['phandle'])[0], *wrapper.cells('iommus')[1:])
     print('PASS: FAT readback matches PKX110 register windows, fault interrupt order, firmware handoff and 41 ACTLR entries', flush=True)
-    return [gic['phandle'], smmu['interrupt-parent'], smmu['interrupts'], ipcc['interrupts']]
+    other_irqs = b''.join(nodes[bus + name]['interrupts'] for name in ('usb-device', *engines))
+    return [gic['phandle'], smmu['interrupt-parent'], smmu['interrupts'], ipcc['interrupts'], other_irqs]
+
+
+def kernel_routines(source, names):
+    methods = []
+    for name in names:
+        match = re.search(r'^[^\n{};]+\n' + re.escape(name) + r'\([^;{]*\)\n\{.*?^\}', source, re.M | re.S)
+        if not match:
+            raise ValueError(f'Selected XNU source is missing {name}')
+        methods.append(match.group())
+    return '\n'.join(methods)
 
 
 def check_iokit(temp, tree, nodes):
@@ -84,13 +95,10 @@ def check_iokit(temp, tree, nodes):
     dt = (kernel / 'Kernel/IODeviceTreeSupport.cpp').read_text()
     mapper = (kernel / 'Kernel/IOMapper.cpp').read_text()
     fixture = (DEVICE / 'scripts/fixtures/ios18-iokit-providers.cpp').read_text()
-    def routines(source, names):
-        return '\n'.join(re.search(r'^[^\n{};]+\n' + re.escape(name) + r'\([^;{]*\)\n\{.*?^\}',
-                                   source, re.M | re.S).group() for name in names)
     dt_names = ['AddPHandle', 'FindPHandle', 'GetUInt32', 'IODTFindInterruptParent',
                 'IODTInterruptControllerName', 'IODTGetICellCounts', 'IODTMapOneInterrupt']
-    fixture = fixture.replace('/* KERNEL INTERRUPT ROUTINES */', routines(dt, dt_names))
-    fixture = fixture.replace('/* KERNEL MAPPER ROUTINES */', routines(mapper, ['IOMapper::start', 'IOMapper::copyMapperForDeviceWithIndex']))
+    fixture = fixture.replace('/* KERNEL INTERRUPT ROUTINES */', kernel_routines(dt, dt_names))
+    fixture = fixture.replace('/* KERNEL MAPPER ROUTINES */', kernel_routines(mapper, ['IOMapper::start', 'IOMapper::copyMapperForDeviceWithIndex']))
     keys = dict(re.findall(r'(gIODT\w+Key)\s*=\s*OSSymbol::withCStringNoCopy\(\s*"([^"]+)"', dt))
     header = (kernel / 'IOKit/IOKitKeys.h').read_text()
     keys['gIOMapperIDKey'] = re.search(r'#define\s+kIOMapperIDKey\s+"([^"]+)"', header).group(1)
@@ -114,23 +122,40 @@ def check_iokit(temp, tree, nodes):
     subprocess.run([exe], timeout=30, check=True)
 
 
-def exercise(temp, tree, data):
+def exercise(temp, tree, data, kernel):
     cpu = tree / 'drivers/PaganiArmCpu'
     source = (cpu / 'ArmCpu.cpp').read_text()
     registry = source[source.index('enum { kFirstSpi'):source.index('static uint64_t gBootAffinity')]
-    routines = [registry]
-    for name in ('spiIpiConfigure', 'armcpu_spi_resolve', 'armcpu_spi_attach', 'armcpu_spi_count', 'dispatchPeripheralSpi'):
-        routines.append(re.search(r'^(?:static|extern "C")[^\n]+\b' + name + r' \([^;{]*\)\n\{.*?^\}', source, re.M | re.S).group())
-    code = '\n'.join(routines).replace('__asm__ volatile ("dsb sy" ::: "memory");',
+    pieces = [registry]
+    for name in ('spiIpiConfigure', 'decodeGicSpi', 'armcpu_spi_resolve', 'claimSpi', 'configureSpi',
+                 'armcpu_spi_attach', 'armcpu_spi_count', 'dispatchPeripheralSpi'):
+        match = re.search(r'^(?:static|extern "C")[^\n]+\b' + name + r' \([^;{]*\)\n\{.*?^\}', source, re.M | re.S)
+        if not match:
+            raise ValueError(f'Selected ArmCpu source is missing {name}')
+        pieces.append(match.group())
+    pieces.append(source[source.index('class PaganiGicInterruptController :'):source.rindex('#endif')])
+    code = '\n'.join(pieces).replace('__asm__ volatile ("dsb sy" ::: "memory");',
                                        'std::atomic_thread_fence(std::memory_order_seq_cst);')
     fixture = (DEVICE / 'scripts/fixtures/pagani-spi-routing.cpp').read_text()
+    service = (kernel / 'Kernel/IOService.cpp').read_text()
+    names = ('resolveInterrupt', 'lookupInterrupt', 'registerInterrupt', 'unregisterInterrupt',
+             'getInterruptType', 'enableInterrupt', 'disableInterrupt', 'causeInterrupt')
+    fixture = fixture.replace('/* KERNEL SERVICE ROUTINES */', kernel_routines(service, ['IOService::' + name for name in names]))
+    dt = (kernel / 'Kernel/IODeviceTreeSupport.cpp').read_text()
+    fixture = fixture.replace('/* KERNEL CONTROLLER NAME */', kernel_routines(dt, ['IODTInterruptControllerName']))
+    adsp_dir = tree / 'drivers/PaganiAdsp'
+    adsp = (adsp_dir / 'PaganiAdsp.cpp').read_text()
+    fixture = fixture.replace('/* ADSP REGISTER CONSTANTS */', re.search(r'enum : uint32_t \{.*?^\};', adsp, re.M | re.S).group())
+    irq = adsp[adsp.index('#if defined(PAGANI_ADSP_DARWIN24)\nvoid ipccIrq'):adsp.index('// ---- the PaganiAdspOps')]
+    doorbells = adsp[adsp.index('#if defined(PAGANI_ADSP_DARWIN24)\nIOReturn releaseIpccInterrupt'):adsp.index('void opSurvey')]
+    fixture = fixture.replace('/* ADSP DOORBELL ROUTINES */', irq + doorbells)
     test = temp / 'routing.cpp'
     test.write_text(fixture.replace('/* PRODUCTION ROUTINES */', code))
     exe = temp / 'routing'
     subprocess.run(['c++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    '-fno-sanitize-recover=all', '-pthread', '-I', cpu, test, '-o', exe], check=True)
+                    '-fno-sanitize-recover=all', '-pthread', '-I', cpu, '-I', adsp_dir, test, '-o', exe], check=True)
     files = []
-    for name, value in zip(('gic', 'parent', 'smmu', 'ipcc'), data):
+    for name, value in zip(('gic', 'parent', 'smmu', 'ipcc', 'other-irqs'), data):
         path = temp / name
         path.write_bytes(value)
         files.append(path)
@@ -149,7 +174,7 @@ def main():
         payload.write_volume(stage, image, 'UNIXNU', 64)
         nodes = decode(subprocess.check_output(['mtype', '-i', image, '::/kernel.macho.adt']))
         live = devicetree.read_fdt((DEVICE / 'sysinfo/live.dtb').read_bytes())
-        exercise(temp, ctx.tree, check_handoff(nodes, live))
+        exercise(temp, ctx.tree, check_handoff(nodes, live), ctx.tree / '.cache/xnu-work/iokit')
         check_iokit(temp, ctx.tree, nodes)
 
 

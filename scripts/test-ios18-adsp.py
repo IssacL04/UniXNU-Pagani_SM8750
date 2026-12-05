@@ -87,6 +87,9 @@ def main():
     adsp_imports = subprocess.check_output(['llvm-nm', '-ju', archive], text=True).splitlines()
     cpu_exports = subprocess.check_output(['llvm-nm', '-jgU', tree / 'build/armcpu/libArmCpu.a'], text=True).splitlines()
     assert '_armcpu_spi_resolve' in adsp_imports and '_armcpu_spi_resolve' in cpu_exports
+    assert '__ZTV28PaganiGicInterruptController' in cpu_exports
+    assert '__ZN9IOService22waitForMatchingServiceEP12OSDictionaryy' in adsp_imports
+    assert not {'_armcpu_spi_attach', '_armcpu_spi_disable'}.intersection(adsp_imports)
     for folder, key in [(source, 'source_sha256'), (platform, 'platform_sha256')]:
         for name, digest in report[key].items():
             assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest
