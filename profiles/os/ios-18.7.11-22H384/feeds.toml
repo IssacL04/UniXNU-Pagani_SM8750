@@ -12,6 +12,14 @@ git = "https://github.com/apple-oss-distributions/libdispatch.git"
 ref = "libdispatch-1521.140.2"
 commit = "934ff27e48ab7a6ee799442c5f19ebbb990567e8"
 
+# Apple's macos-156 release.json pairs this tag with xnu-11417.140.69.
+[[source]]
+name = "libpthread"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libpthread.git"
+ref = "libpthread-536"
+commit = "1ebf56b3a702df53213c2996e5e128a535d2577e"
+
 [[source]]
 name = "AvailabilityVersions"
 kind = "refer"

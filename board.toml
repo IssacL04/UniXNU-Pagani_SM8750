@@ -149,6 +149,9 @@ home-button-type = 2
 [package.defconfig]
 "ios-18.7.11-22H384" = "oneplus13t_ios18_defconfig"
 
+[package.lockfile]
+"ios-18.7.11-22H384" = "unixnu.22H384.lock"
+
 [os_overrides."ios-18.7.11-22H384"]
 remove = ["payload.skip_setup_tool", "payload.skip_setup_args"]
 

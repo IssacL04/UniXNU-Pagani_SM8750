@@ -1,0 +1,22 @@
+# Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
+
+[source."AvailabilityVersions"]
+commit = "2f2dc3dd7fadd28f600d7ef517737ea99be4b94f"
+
+[source."IOStorageFamily"]
+commit = "1b96f8f04b9dff4dc0277ac43625bf694e62c5aa"
+
+[source."corecrypto-2023"]
+commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
+
+[source."libdispatch"]
+commit = "934ff27e48ab7a6ee799442c5f19ebbb990567e8"
+
+[source."libplatform"]
+commit = "8b02fc711d41a40477bfe857dd39755f250d1d7e"
+
+[source."libpthread"]
+commit = "1ebf56b3a702df53213c2996e5e128a535d2577e"
+
+[source."xnu"]
+commit = "43a90889846e00bfb5cf1d255cdc0a701a1e05a4"
