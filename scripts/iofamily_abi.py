@@ -10,8 +10,8 @@ sys.path.insert(0, str(TREE / 'kits/XnuPrelink'))
 from kc_image import Image, scan
 
 
-def object_slots(path, table):
-    """Read the authenticated pointer relocations and the public methods named by them."""
+def object_symbol(path, symbol):
+    """Locate a defined symbol and its section in a kernel Mach-O object."""
     data = path.read_bytes()
     check_object(data, path.name)
     cursor, sections = 32, []
@@ -32,20 +32,78 @@ def object_slots(path, table):
         string, kind, _, _, value = struct.unpack_from('<IBBHQ', data, symoff + 16 * index)
         name = data[stroff + string:data.index(b'\0', stroff + string)].decode()
         names.append(name)
-        if kind & 0x0e == 0x0e and name == table:
-            tables.append(value + 16)  # skip the offset-to-top and RTTI entries
+        if kind & 0x0e == 0x0e and name == symbol:
+            tables.append(value)
     start, = tables
-    va, _, fileoff, _, reloff, count = next(s for s in sections if s[0] <= start < s[0] + s[1])
+    section = next(s for s in sections if s[0] <= start < s[0] + s[1])
+    return data, start, section, names
+
+
+def object_slots(path, table):
+    """Read the authenticated pointer relocations and the public methods named by them."""
+    data, start, (va, _, fileoff, _, reloff, count), names = object_symbol(path, table)
+    start += 16  # skip the offset-to-top and RTTI entries
     methods = {}
     for offset, info in struct.iter_unpack('<II', data[reloff:reloff + 8 * count]):
         if info >> 28 == 11 and info & (1 << 27):  # external ARM64_RELOC_AUTHENTICATED_POINTER
             value, = struct.unpack_from('<Q', data, fileoff + offset)
-            signature = (value >> 63, value >> 49 & 3, value >> 32 & 0xffff, value >> 48 & 1)
+            signature = pointer_signature(value)
             methods[va + offset] = (names[info & 0xffffff], signature)
     slots = []
     while start + 8 * len(slots) in methods:
         slots.append(methods[start + 8 * len(slots)])
     return slots
+
+
+def pointer_signature(value):
+    return (value >> 63, value >> 49 & 3, value >> 32 & 0xffff, value >> 48 & 1)
+
+
+def match_user_client_dispatch(member, fixups, obj, symbol, count):
+    """Match IOExternalMethodDispatch2022 argument checks, async flags, and authenticated action pointers."""
+    data, va, (base, size, offset, _, reloc, nreloc), _ = object_symbol(obj, symbol)
+    stride = 40
+    if va + count * stride > base + size:
+        raise ValueError('truncated external method table')
+    auth = set()
+    for off, info in struct.iter_unpack('<II', data[reloc:reloc + nreloc * 8]):
+        position = base + off
+        if va <= position < va + count * stride:
+            if (position - va) % stride or info >> 28 != 11 or not info & (1 << 27):
+                raise ValueError('unexpected relocation inside external method table')
+            auth.add(position)
+    rows = []
+    for i in range(count):
+        pos = va + i * stride
+        raw = data[offset + pos - base:offset + pos - base + stride]
+        value, = struct.unpack_from('<Q', raw)
+        signature = pointer_signature(value) if pos in auth else None
+        # This release uses per-operation entitlement checks in the client. The
+        # optional table entitlement field is null in every entry on both sides.
+        if any(raw[32:]) or (signature is None and value):
+            raise ValueError('unexpected native external method pointer')
+        rows.append((raw[8:], signature))
+
+    const, = [s for s in member.sections if (s['segment'], s['name']) == ('__DATA_CONST', '__const')]
+    contents = member.read(const['va'], const['size'])
+    starts = set(member.function_starts())
+    matches = 0
+    for index in range(0, len(contents) - count * stride + 1, 8):
+        for i, (checks, signature) in enumerate(rows):
+            at = index + i * stride
+            address = const['va'] + at
+            target = fixups.get(address)
+            if (contents[at + 8:at + stride] != checks or address + 32 in fixups or
+                    (target[1:] if target else None) != signature or
+                    (target is None and any(contents[at:at + 8]))):
+                break
+            if target and target[0] not in starts:
+                break
+        else:
+            matches += 1
+    if matches != 1:
+        raise ValueError(f'{symbol}: expected one matching donor external method table, found {matches}')
+    return count
 
 
 def match_donor(data, signatures, getter_index, family, base, *, instance_bytes=None):

@@ -5,12 +5,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import runpy
 import subprocess
 import tempfile
 
-from iofamily_abi import match_donor, object_slots
+from iofamily_abi import match_donor, object_slots, match_user_client_dispatch
 from fileset_emit import prelink_info
 from kc_image import Image
 from kernel_target import TRIPLE, check_object
@@ -39,6 +40,7 @@ def compile_hid(work, hid, graphics, inputs, device):
     include = work / 'include'
     for name, path in {
         'IOKit/hid': hid / 'IOHIDFamily',
+        'IOKit/IOReporter.h': xnu / 'iokit/IOKit/IOKernelReporters.h',
         'IOKit/hidsystem': hid / 'IOHIDSystem/IOKit/hidsystem',
         'IOKit/graphics': graphics / 'IOGraphicsFamily/IOKit/graphics',
         'DriverKit': xnu / 'iokit/DriverKit',
@@ -79,13 +81,23 @@ def compile_hid(work, hid, graphics, inputs, device):
     # IOHIDElement and IOHIDElementPrivate share one translation unit.
     elements = [hid / 'IOHIDFamily' / (name + '.cpp') for name in ELEMENT_SIZES if name != 'IOHIDElement']
     debug = hid / 'IOHIDFamily/IOHIDDebug.c'
+    port = device / 'profiles/os/ios-18.7.11-22H384/patches/iohidfamily'
+    # Use the kernel analytics API and the property set implemented by the mobile
+    # interface. Patch disposable copies of the pinned public sources.
+    ported = [work / (name + '.cpp') for name in ('IOHIDDevice', 'IOHIDInterface', 'IOHIDLibUserClient',
+                                                  'IOHIDFamilyPrivate')]
+    for source in ported:
+        shutil.copyfile(hid / 'IOHIDFamily' / source.name, source)
+    with (port / 'native-hid.patch').open('rb') as patch:
+        subprocess.run(['patch', '-s', '-F', '0', '-p1'], cwd=work, stdin=patch, check=True)
+    device_sources = [*ported, hid / 'IOHIDFamily/IOHIDEventSource.cpp']
     layout = work / 'hid-element-layout.h'
     layout.write_text(''.join(f'#include <IOKit/hid/{name}.h>\nstatic_assert(sizeof({name}) == {size});\n'
-                              for name, size in ELEMENT_SIZES.items()))
+                              for name, size in {**ELEMENT_SIZES, 'IOHIDEventSource': 72}.items()))
     for recipe, sources in (
             ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
              [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
-              FIXTURES / 'pagani-hid-abi.cpp', *elements, *dispatch]),
+              FIXTURES / 'pagani-hid-abi.cpp', *elements, *dispatch, *device_sources]),
             ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
                                                 *parser_sources, debug])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
@@ -94,7 +106,11 @@ def compile_hid(work, hid, graphics, inputs, device):
             cmd = compile_command(record, source, obj)
             if source.name == 'pagani-hid-abi.cpp':
                 cmd.extend(['-include', layout])
-            if source.is_relative_to(hid) or source in dispatch or source.name == 'pagani-hid-abi.cpp':
+            if source in device_sources or source.name == 'pagani-hid-abi.cpp':
+                cmd.extend(['-include', port / 'IOHIDDeviceCompatibility.h', '-I', system])
+            if source.name == 'IOHIDLibUserClient.cpp':
+                cmd.extend(['-idirafter', xnu / 'osfmk'])
+            if source.is_relative_to(hid) or source in dispatch or source in ported or source.name == 'pagani-hid-abi.cpp':
                 cmd.extend(['-I', hid / 'IOHIDFamily', '-I', system / 'IOKit/hidsystem'])
             if source.name == 'IOHIDElementPrivate.cpp':
                 # Published wire IDs from AppleHIDUsageTables.h, IOHIDFamily-1035.70.7.
@@ -106,7 +122,7 @@ def compile_hid(work, hid, graphics, inputs, device):
                             f'-ffile-prefix-map={work}=pagani-hid-generated', f'-DPAGANI_DONOR_HID_BYTES={HID_BASE_BYTES}'],
                            cwd=record['directory'], check=True)
             check_object(obj.read_bytes(), source.name)
-    return [work / (source.stem + '.o') for source in [*parser_sources, debug, *elements, *dispatch]]
+    return [work / (source.stem + '.o') for source in [*parser_sources, debug, *elements, *dispatch, *device_sources]]
 
 
 def donor_layout(donor, obj, name, size):
@@ -137,6 +153,43 @@ def qualify_hid_dispatch(work, archive, donor):
     return dict(action=action, **layout, linked_definitions=sorted(required))
 
 
+def qualify_device(work, archive, donor):
+    device = work / 'IOHIDDevice.o'
+    classes = {}
+    for name, obj, size in [('IOHIDDevice', device, HID_BASE_BYTES), ('IOHIDAsyncReportQueue', device, 96),
+                            ('IOHIDEventSource', work / 'IOHIDEventSource.o', 72),
+                            ('IOHIDInterface', work / 'IOHIDInterface.o', 264),
+                            ('IOHIDLibUserClient', work / 'IOHIDLibUserClient.o', 416),
+                            ('IOHIDOOBReportDescriptor', work / 'IOHIDLibUserClient.o', 256)]:
+        classes[name] = donor_layout(donor, obj, name, size)
+    # Link the same two consumers that pull in the base class in the actual kernel.
+    consumers = [work / name for name in ('PaganiButtons.o', 'PaganiTouch.o')]
+    defined = link_definitions(work / 'device-link.o', *consumers, archive)
+    undefined = subprocess.check_output(['xcrun', 'nm', '-ju', *consumers, work / 'IOHIDDevice.iig.o'], text=True)
+    required = {name for name in undefined.splitlines() if re.match(r'^__Z(?:NK?|TV)11IOHIDDevice', name)}
+    if not required or required - defined:
+        raise ValueError(f'incomplete native HID device link: {sorted(required - defined)}')
+
+    # Compare the expanded upstream policy (including the vendor pages) byte-for-byte
+    # with the table in this fileset member's read-only data.
+    policy = work / 'inductive-usages.bin'
+    subprocess.run(['xcrun', 'segedit', work / 'pagani-hid-abi.o', '-extract', '__TEXT', '__hid_usages', policy], check=True)
+    packed = policy.read_bytes()
+    image = Image(donor)
+    member = Image(donor, image.entries['com.apple.iokit.IOHIDFamily'][1])
+    const, = [s for s in member.sections if (s['segment'], s['name']) == ('__TEXT', '__const')]
+    if len(packed) != 48 or member.read(const['va'], const['size']).count(packed) != 1:
+        raise ValueError('inductive HID usage table differs from 22H384')
+    # The kernel-to-user report path must resolve through the actual queue and client.
+    delivery = '__ZN18IOHIDLibUserClient14processElementEP18_IOHIDElementValueP23IOHIDReportElementQueue'
+    if delivery not in defined:
+        raise ValueError('native element queue did not pull in the HID library user client')
+    selectors = match_user_client_dispatch(member, image.fixups(), work / 'IOHIDLibUserClient.o',
+                                           '__ZN18IOHIDLibUserClient8sMethodsE', 19)
+    return dict(classes=classes, resolved_device_symbols=sorted(required), inductive_usage_ranges=8,
+                user_client_dispatch_entries=selectors)
+
+
 def archive_reports(work, objects, donor):
     archive = work / 'libIOHIDReportSupport.a'
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], env=dict(os.environ, ZERO_AR_DATE='1'), check=True)
@@ -148,16 +201,18 @@ def archive_reports(work, objects, donor):
     parser_calls = {name for name in subprocess.check_output(
         ['xcrun', 'nm', '-ju', work / 'IOHIDElementContainer.o'], text=True).splitlines() if name.startswith('_HID')}
     required = {factory, '__HIDLogCategory', *parser_calls, *(f'__ZTV{len(name)}{name}' for name in ELEMENT_SIZES)}
-    family_imports = sorted(name for name in imports if 'HID' in name)
-    delivery = '__ZN18IOHIDLibUserClient14processElementEP18_IOHIDElementValueP23IOHIDReportElementQueue'
-    if not parser_calls or required - definitions or set(family_imports) - {delivery}:
+    family_imports = sorted(name for name in imports if 'HID' in name or 'IOHIKeyboard' in name or 'IOHIPointing' in name)
+    pm_calls = {'__ZN9IOService15getPMRootDomainEv', '__ZN14IOPMrootDomain17requestUserActiveEP9IOServicePKc'}
+    if pm_calls - set(imports):
+        raise ValueError('mobile HID activity did not link to the XNU power management root domain')
+    if not parser_calls or required - definitions or family_imports:
         raise ValueError(f'incomplete HID report link: missing {sorted(required - definitions)}, imports {family_imports}')
     layouts = {}
     for name, size in ELEMENT_SIZES.items():
         obj = work / (('IOHIDElementPrivate' if name == 'IOHIDElement' else name) + '.o')
         layouts[name] = donor_layout(donor, obj, name, size)
     return archive, dict(members=[obj.name for obj in objects], element_classes=layouts,
-                         driverkit=qualify_hid_dispatch(work, archive, donor),
+                         driverkit=qualify_hid_dispatch(work, archive, donor), device=qualify_device(work, archive, donor),
                          resolved_parser_calls=sorted(parser_calls), remaining_family_imports=family_imports,
                          sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
 
@@ -187,6 +242,20 @@ def check_reports(work, hid, device, inputs):
     subprocess.run(['/usr/bin/c++', '-std=c++17', *flags, '-I', work, FIXTURES / 'pagani-hid-digitizer.cpp',
                     *[parser_objects / (src.stem + '.o') for src in sources], '-o', binary], env=host_env, check=True)
     subprocess.run([binary], check=True)
+
+    methods = []
+    for filename, names in [('IOHIDDevice.cpp', ['IOHIDDevice::handleOpen', 'IOHIDDevice::handleClose',
+                                                 'IOHIDDevice::handleIsOpen']),
+                            ('IOHIDFamilyPrivate.cpp', ['IOHIDSystemActivityTickle'])]:
+        source = (work / filename).read_text()
+        for name in names:
+            body, = re.findall(r'^(?:bool|void) ' + name + r'\([^\n]+\)[^\n]*\n\{[\s\S]*?^\}', source, re.M)
+            methods.append(body)
+    (work / 'hid-ownership-methods.inc').write_text('\n'.join(methods) + '\n')
+    ownership = work / 'hid-ownership'
+    subprocess.run(['/usr/bin/c++', '-std=c++17', '-D__unused=__attribute__((unused))', '-I', work,
+                    FIXTURES / 'pagani-hid-ownership.cpp', '-o', ownership], env=host_env, check=True)
+    subprocess.run([ownership], check=True)
 
 
 def check_touch_transport(work, inputs, device):
@@ -365,7 +434,8 @@ def main():
         touch_archive.replace(output / touch_archive.name)
         report_archive.replace(output / report_archive.name)
         temp_report.replace(report)
-    print(f'PASS: native HID archives, {len(report_objects)} report objects, {len(ELEMENT_SIZES)} donor class layouts, '
+    layouts = len(ELEMENT_SIZES) + len(report_support['device']['classes']) + 1  # includes the DriverKit completion action
+    print(f'PASS: native HID archives, {len(report_objects)} report objects, {layouts} donor class layouts, '
           '207 IOHIDDevice slots, TouchComm v1/v2 and 1024 contact subsets through IOHIDEventDriver')
 
 

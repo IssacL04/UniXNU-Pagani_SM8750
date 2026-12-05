@@ -1,0 +1,166 @@
+--- a/IOHIDDevice.cpp
++++ b/IOHIDDevice.cpp
+@@ -57,12 +57,10 @@
+ #include <stdatomic.h>
+ #include <libkern/c++/OSBoundedArrayRef.h>
+
+-#if TARGET_OS_IOS && !TARGET_OS_VISION
+-#include <IOKit/coreanalytics/CoreAnalyticsHub.h>
+-#endif
+-
++#if TARGET_OS_OSX
+ #include "IOHIKeyboard.h"
+ #include "IOHIPointing.h"
++#endif
+
+
+ #include <IOKit/hidsystem/IOHIDShared.h>
+@@ -119,6 +117,8 @@
+                                 UInt32               completionTimeout,
+                                 IOHIDCompletion *    completion);
+ };
++
++static_assert(sizeof(IOHIDAsyncReportQueue) == 96);
+
+ OSDefineMetaClassAndStructors( IOHIDAsyncReportQueue, IOEventSource )
+
+@@ -1229,6 +1229,7 @@
+         _seizedClient = client;
+         messageClients(kIOMessageServiceIsRequestingClose, (void*)(intptr_t)options);
+
++#if TARGET_OS_OSX
+         IOHIKeyboard * keyboard = OSDynamicCast(IOHIKeyboard, getProvider());
+         IOHIPointing * pointing = OSDynamicCast(IOHIPointing, getProvider());
+         if (keyboard) {
+@@ -1236,6 +1237,7 @@
+         } else if (pointing) {
+             pointing->IOHIPointing::message(kIOHIDSystemDeviceSeizeRequestMessage, this, (void *)true);
+         }
++#endif
+     }
+
+ exit:
+@@ -1258,6 +1260,7 @@
+         if (client == _seizedClient) {
+             _seizedClient = NULL;
+
++#if TARGET_OS_OSX
+             IOHIKeyboard * keyboard = OSDynamicCast(IOHIKeyboard, getProvider());
+             IOHIPointing * pointing = OSDynamicCast(IOHIPointing, getProvider());
+             if (keyboard) {
+@@ -1265,6 +1268,7 @@
+             } else if (pointing) {
+                 pointing->IOHIPointing::message(kIOHIDSystemDeviceSeizeRequestMessage, this, (void *)false);
+             }
++#endif
+         }
+
+         _performTickle = ShouldPostDisplayActivityTickles(this, _clientSet, _seizedClient);
+@@ -2857,18 +2861,11 @@
+     OSObject* manufacturerString = NULL;
+     OSObject* productString = NULL;
+     OSObject* reportDescriptor = NULL;
+-    CoreAnalyticsHub * analyticsService = NULL;
+-
+-    OSDictionary * matching = IOService::serviceMatching(kCoreAnalyticsMatchingClassName);
+     OSString * eventNameStr = OSString::withCString("com.apple.hid.inductive.allowlist.reject");
+-    OSIterator * analyticsIterator = IOService::getMatchingServices(matching);
+-
+-    __Require(analyticsIterator, exit);
+-    analyticsService = OSDynamicCast(CoreAnalyticsHub, analyticsIterator->getNextObject());
+-
+-    __Require(analyticsService, exit);
++    __Require(eventNameStr, exit);
+
+     analyticsDict = OSDictionary::withCapacity(6);
++    __Require(analyticsDict, exit);
+     transport = device->newTransportString();
+     vendorID = device->newVendorIDNumber();
+     productID = device->newProductIDNumber();
+@@ -2917,10 +2914,9 @@
+         }
+     }
+
+-    analyticsService->analyticsSendEventLazy(eventNameStr, analyticsDict);
++    device->CoreAnalyticsSendEvent(0, eventNameStr, analyticsDict);
+
+ exit:
+-    OSSafeReleaseNULL(matching);
+     OSSafeReleaseNULL(transport);
+     OSSafeReleaseNULL(vendorID);
+     OSSafeReleaseNULL(productID);
+@@ -2929,8 +2925,6 @@
+     OSSafeReleaseNULL(reportDescriptor);
+     OSSafeReleaseNULL(eventNameStr);
+     OSSafeReleaseNULL(analyticsDict);
+-    OSSafeReleaseNULL(analyticsService);
+-    OSSafeReleaseNULL(analyticsIterator);
+ }
+ #endif
+ #endif
+--- a/IOHIDInterface.cpp
++++ b/IOHIDInterface.cpp
+@@ -959,10 +959,6 @@
+         { .key = kIOHIDBuiltInKey,                      .type = OSTypeID(OSBoolean) },
+         { .key = kIOHIDPointerAccelerationSupportKey,   .type = OSTypeID(OSBoolean) },
+         { .key = kIOHIDScrollAccelerationSupportKey,    .type = OSTypeID(OSBoolean) },
+-        { .key = kIOHIDSupportsIOFastPathKey,           .type = OSTypeID(OSBoolean) },
+-        { .key = kIOHIDSpatialBluetoothAccessoryKey,    .type = OSTypeID(OSBoolean) },
+-        { .key = kIOUniformTypeIdentifiersKey,          .type = OSTypeID(OSObject)  },
+-        { .key = kIOHIDSupportsInputTopology,           .type = OSTypeID(OSBoolean) },
+     };
+     const size_t count = sizeof(properties) / sizeof(properties[0]);
+
+--- a/IOHIDLibUserClient.cpp
++++ b/IOHIDLibUserClient.cpp
+@@ -46,7 +46,7 @@
+ #include "IOHIDEventQueue.h"
+ #include "IOHIDReportElementQueue.h"
+ #include "IOHIDDebug.h"
+-#include <IOKit/hidsystem/IOHIDUsageTables.h>
++#include <IOKit/hid/IOHIDUsageTables.h>
+ #include "IOHIDPrivateKeys.h"
+ #include <IOKit/hid/IOHIDDeviceKeys.h>
+ #include <AssertMacros.h>
+--- a/IOHIDFamilyPrivate.cpp
++++ b/IOHIDFamilyPrivate.cpp
+@@ -24,6 +24,10 @@
+ #include "IOHIDFamilyPrivate.h"
+
+ #include "IOHIDSystem.h"
++#if !TARGET_OS_OSX
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include "IOHIDFamilyTrace.h"
++#endif
+ #include "OSStackRetain.h"
+ #include "IOHIDPrivateKeys.h"
+ #include "IOHIDDebug.h"
+@@ -476,11 +480,28 @@
+ void IOHIDSystemActivityTickle(SInt32 nxEventType, IOService *sender)
+ {
+     HIDLogInfo("HID Activity Tickle (type:%d sender:%llx)", nxEventType, sender ? sender->getRegistryEntryID() : 0);
++#if TARGET_OS_OSX
+     IOHIDSystem *ioSys = IOHIDSystem::instance();
+     if (ioSys) {
+         intptr_t event = nxEventType;
+         ioSys->message(kIOHIDSystemActivityTickle, sender, (void*)event);
+     }
++#else
++    // Mobile has no IOHIDSystem singleton. Deliver activity to its PM recipient.
++    IOPMrootDomain *root = IOService::getPMRootDomain();
++    if (!root || !sender) {
++        return;
++    }
++    if (nxEventType >= 0 && nxEventType <= NX_LASTEVENT) {
++        char reason[64];
++        snprintf(reason, sizeof(reason), "kIOHIDSystemActivityTickle nxEvent: %#x", IOHID_DEBUG_CODE(nxEventType));
++        root->requestUserActive(sender, reason);
++    } else if (nxEventType == NX_HARDWARE_TICKLE) {
++        root->requestUserActive(sender, "kIOHIDSystemActivityTickle NX_HARDWARE_TICKLE");
++    } else {
++        HIDLogError("Unsupported HID activity event %d from %llx", nxEventType, sender->getRegistryEntryID());
++    }
++#endif
+ }
+
+ extern "C" int  kern_stack_snapshot_with_reason(char *reason);
