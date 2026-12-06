@@ -56,7 +56,7 @@ def build_fixture(tree, work, page_fixture=None):
     asm = (objects / 'assym.s').read_text()
     offsets = {name: int(re.search(r'^#define ' + name + r' (\d+)$', asm, re.M)[1])
                for name in ('TH_THREAD_RO', 'THREAD_RO_TASK', 'TASK_NATIVE_PRIVATE_KEYS', 'TASK_JOP_PID', 'TH_NATIVE_REGION_KEYS',
-                            'TH_JOP_PID', 'ACT_CPUDATAP', 'NATIVE_PAC_BOOT_READY', 'SS64_X0', 'SS64_SP')}
+                            'TH_JOP_PID', 'TH_ARM_MACHINE_FLAGS', 'ACT_CPUDATAP', 'NATIVE_PAC_BOOT_READY', 'SS64_X0', 'SS64_SP')}
     return Image(binary.read_bytes()), dis, offsets
 
 
@@ -249,6 +249,32 @@ def run(tree, *, page_fixture=None, page_check=None):
     print('PASS: EL0 and the native pmap agree on IA/DA for shared and distinct regions on eight CPUs')
     print('PASS: two cold boots, seven secondary starts, 32 EL0 returns through four vector types, 32 nested EL1 returns')
     print('PASS: IB/DB pointer authentication and GA codes agree across CPUs and fork, with distinct kernel and new-task keys')
+
+    # Mixed arm64/arm64e EL0 policy: disabling user JOP clears SCTLR_EL1.{EnIA,EnDA}
+    # on EL0 return, and every EL0->EL1 vector re-enables them before kernel code runs.
+    pac_ia_da = (1 << 31) | (1 << 27)
+    cpu.mem_write(TRO + offsets['THREAD_RO_TASK'], words((TASK,)))
+    invoke(cpu, '_ml_thread_set_jop_pid', THREAD, TASK)
+    cpu.cpr_write(3, 0, 13, 0, 4, THREAD)
+    for entry, entry_end in vectors:
+        cpu.mem_write(THREAD + offsets['TH_ARM_MACHINE_FLAGS'], struct.pack('<I', 1 << 1))  # DISABLE_USER_JOP
+        saved = exception_return(cpu, 0)
+        assert (cpu.cpr_read(3, 0, 1, 0, 0) & pac_ia_da) == 0
+        cpu.context_restore(saved)
+        cpu.reg_write(arm.UC_ARM64_REG_PSTATE, 0x3c5)
+        cpu.reg_write(arm.UC_ARM64_REG_SP, stack)
+        execute(cpu, entry, entry_end)
+        cpu.reg_write(arm.UC_ARM64_REG_SP, stack)
+        assert (cpu.cpr_read(3, 0, 1, 0, 0) & pac_ia_da) == pac_ia_da
+    cpu.mem_write(THREAD + offsets['TH_ARM_MACHINE_FLAGS'], struct.pack('<I', 0))
+    saved = exception_return(cpu, 0)
+    assert (cpu.cpr_read(3, 0, 1, 0, 0) & pac_ia_da) == pac_ia_da
+    cpu.context_restore(saved)
+    cpu.reg_write(arm.UC_ARM64_REG_PSTATE, 0x3c5)
+    cpu.reg_write(arm.UC_ARM64_REG_SP, stack)
+    execute(cpu, *vectors[0])
+    cpu.reg_write(arm.UC_ARM64_REG_SP, stack)
+    print('PASS: mixed arm64/arm64e EL0 policy toggles SCTLR_EL1.{EnIA,EnDA} and restores them on all four EL0->EL1 vectors')
 
     if page_check:
         # The worker and consumer have separate task/thread structures on one CPU.

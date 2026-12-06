@@ -1,0 +1,39 @@
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -719,6 +719,15 @@ el1_sp1_serror_vector_long:
+ .macro EL0_64_VECTOR guest_label
+ 	stp		x0, x1, [sp, #-16]!					// Save x0 and x1 to the exception stack
+ #if HAS_NATIVE_PAC
++	/* Re-enable kernel IA/DA address authentication when trapping from an arm64 process. */
++	mrs		x0, SCTLR_EL1
++	orr		x1, x0, #SCTLR_PACIA_ENABLED
++	orr		x1, x1, #SCTLR_PACDA_ENABLED
++	cmp		x0, x1
++	b.eq	Lnative_pac_entry_sctlr_\@
++	msr		SCTLR_EL1, x1
++	isb
++Lnative_pac_entry_sctlr_\@:
+ 	adrp	x0, EXT(arm64_native_pac_boot)@page
+ 	add		x0, x0, EXT(arm64_native_pac_boot)@pageoff
+ 	NATIVE_LOAD_PRIVATE_KEYS x0, x1
+@@ -1643,6 +1652,20 @@ Lskip_restore_neon_saved_state:
+ 	ldr		x1, [x1, THREAD_RO_TASK]
+ 	add		x1, x1, #TASK_NATIVE_PRIVATE_KEYS
+ 	NATIVE_LOAD_PRIVATE_KEYS x1, x2
++	/* Match XNU's user JOP policy for mixed arm64/arm64e EL0 processes. */
++	mrs		x1, TPIDR_EL1
++	ldr		w2, [x1, TH_ARM_MACHINE_FLAGS]
++	mrs		x3, SCTLR_EL1
++	orr		x4, x3, #SCTLR_PACIA_ENABLED
++	orr		x4, x4, #SCTLR_PACDA_ENABLED
++	tbz		w2, ARM_MACHINE_THREAD_DISABLE_USER_JOP_SHIFT, Lnative_pac_user_apply
++	bic		x4, x4, #SCTLR_PACIA_ENABLED
++	bic		x4, x4, #SCTLR_PACDA_ENABLED
++Lnative_pac_user_apply:
++	cmp		x3, x4
++	b.eq	Lnative_pac_return_to_kernel
++	msr		SCTLR_EL1, x4
++	isb
+ Lnative_pac_return_to_kernel:
+ #endif
+ 

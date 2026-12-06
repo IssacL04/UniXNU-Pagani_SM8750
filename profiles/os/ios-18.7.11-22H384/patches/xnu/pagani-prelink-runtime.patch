@@ -1,0 +1,229 @@
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -74,6 +74,17 @@ extern "C" {
+ #include <libkern/OSKextLibPrivate.h>
+ #include <libkern/c++/OSKext.h>
+ #include <libkern/c++/OSLib.h>
++#include <ptrauth.h>
++
++#if CONFIG_MACF
++extern "C" int mac_late;
++#endif
++#if defined(XNU_SOURCE_CORECRYPTO14)
++extern "C" kmod_info_t *source_corecrypto14_original(void);
++extern "C" kern_return_t source_corecrypto14_start_once(kmod_info_t *module, void *data);
++#endif
++/* AMFI CoreEntitlements GOT binding expects 16 KiB VM page shift on 22H384. */
++extern "C" __attribute__((used)) const unsigned int native_ios18_ce_page_shift = 14;
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOCatalogue.h>
+@@ -8496,9 +8507,62 @@ OSKext::start(bool startDependenciesFlag)
+ 	OSKextLogKextInfo(this, kmod_info->address, kmod_info->size, firehose_tracepoint_code_load);
+ 	result = OSRuntimeInitializeCPP(this);
+ 	if (result == KERN_SUCCESS) {
++#if defined(XNU_SOURCE_CORECRYPTO14)
++		if (kmod_info == source_corecrypto14_original()) {
++			/* The kernel already started the original corecrypto; share that one result. */
++			result = source_corecrypto14_start_once(kmod_info, kmodStartData);
++		} else
++#endif
+ 		result = startfunc(kmod_info, kmodStartData);
+ 	}
+ 
++	/* A boot collection component whose start leaves its security policy unregistered names its
++	 * own registration routine in _NativePrelinkEarlySecurityInit. It runs here, with dependencies
++	 * and constructors ready and before MAC policy lockdown. Original component code runs; no
++	 * policy result is supplied.
++	 */
++	if (result == KERN_SUCCESS && getPropertyForHostArch("_NativePrelinkEarlySecurityInit") != NULL) {
++#if CONFIG_MACF
++		OSNumber *earlyInit = OSDynamicCast(OSNumber, getPropertyForHostArch("_NativePrelinkEarlySecurityInit"));
++		uintptr_t target = 0;
++		bool executable = false;
++		if (!earlyInit || !isPrelinked() || mac_late ||
++		    getPropertyForHostArch(kAppleSecurityExtensionKey) != kOSBooleanTrue ||
++		    __builtin_add_overflow((uintptr_t)earlyInit->unsigned64BitValue(), vm_kernel_slide, &target) ||
++		    (target & 3)) {
++			panic("NativePrelink: invalid early security initializer or phase for %s", getIdentifierCString());
++		}
++		kernel_mach_header_t *header = (kernel_mach_header_t *)kmod_info->address;
++		for (kernel_segment_command_t *seg = firstsegfromheader(header); seg != NULL;
++		    seg = nextsegfromheader(header, seg)) {
++			if (seg->initprot == (VM_PROT_READ | VM_PROT_EXECUTE) && !(seg->maxprot & VM_PROT_WRITE) &&
++			    seg->vmsize >= 4 && target >= seg->vmaddr && target - seg->vmaddr <= seg->vmsize - 4) {
++				executable = true;
++				break;
++			}
++		}
++		if (!executable) {
++			panic("NativePrelink: early security initializer %p outside %s code", (void *)target,
++			    getIdentifierCString());
++		}
++		/*
++		 * A function pointer cast here is signed with the type discriminator but called with a zero one,
++		 * so the call fails authentication. Branch to the checked address directly; the entry is a
++		 * BTI-c function and the clobbers are the AAPCS64 caller-saved set.
++		 */
++		register uint64_t x0 __asm__("x0") = 0;
++		register uint64_t x16 __asm__("x16") = target;
++		__asm__ volatile ("blr x16"
++		    : "+r"(x0), "+r"(x16)
++		    :
++		    : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++		    "x17", "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20",
++		    "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
++#else
++		panic("NativePrelink: early security initializer requires the MAC framework");
++#endif
++	}
++
+ 	flags.starting = 0;
+ 
+ 	/* On success overlap the setting of started/starting. On failure just
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -544,3 +544,122 @@ random_bool_gen_bits(struct bool_gen * bg, unsigned int * buffer, unsigned int c
+ 	}
+ 	return rbits;
+ }
++
++/* Internal source-provider verification; no replacement callbacks or skipped POST. */
++#if defined(XNU_SOURCE_CORECRYPTO14)
++#include <kern/startup.h>
++#include <mach/kmod.h>
++#include <mach-o/loader.h>
++
++extern struct mach_header_64 _mh_execute_header;
++extern kern_return_t corecrypto_kext_start(kmod_info_t *, void *);
++SECURITY_READ_ONLY_LATE(kern_return_t) source_corecrypto14_status = KERN_FAILURE;
++
++/*
++ * A boot kernel collection that carries the original corecrypto makes it the only provider: it is
++ * started here, before anything needs crypto, and OSKext's later start of the same module returns
++ * this result. Registering two providers would leave the second one's PRNG context uninitialized.
++ */
++static SECURITY_READ_ONLY_LATE(kmod_info_t *) source_corecrypto14_original_kmod;
++static unsigned source_corecrypto14_original_state;
++
++kmod_info_t *source_corecrypto14_original(void);
++kern_return_t source_corecrypto14_start_once(kmod_info_t *module, void *data);
++
++kmod_info_t *
++source_corecrypto14_original(void)
++{
++	static const char identifier[] = "com.apple.kec.corecrypto";
++	static bool searched;
++	struct mach_header_64 *kc = (struct mach_header_64 *)PE_get_kc_header(KCKindPrimary);
++
++	if (searched || kc == NULL || kc->filetype != MH_FILESET) {
++		return source_corecrypto14_original_kmod;
++	}
++	searched = true;
++	struct load_command *lc = (struct load_command *)(kc + 1);
++	for (uint32_t i = 0; i < kc->ncmds; i++, lc = (struct load_command *)((uintptr_t)lc + lc->cmdsize)) {
++		struct fileset_entry_command *entry = (struct fileset_entry_command *)lc;
++		if (lc->cmd != LC_FILESET_ENTRY ||
++		    strcmp((const char *)entry + entry->entry_id.offset, identifier) != 0) {
++			continue;
++		}
++		/* The module has no symbols; its kmod_info is the one data record that names it. */
++		struct mach_header_64 *mh = (struct mach_header_64 *)entry->vmaddr;
++		struct load_command *sc = (struct load_command *)(mh + 1);
++		kmod_info_t *found = NULL;
++		for (uint32_t j = 0; j < mh->ncmds; j++, sc = (struct load_command *)((uintptr_t)sc + sc->cmdsize)) {
++			struct segment_command_64 *seg = (struct segment_command_64 *)sc;
++			if (sc->cmd != LC_SEGMENT_64 || !(seg->initprot & VM_PROT_WRITE) || seg->filesize < sizeof(kmod_info_t)) {
++				continue;
++			}
++			for (uintptr_t at = seg->vmaddr; at + sizeof(kmod_info_t) <= seg->vmaddr + seg->filesize; at += 4) {
++				kmod_info_t *candidate = (kmod_info_t *)at;
++				if (candidate->info_version == KMOD_INFO_VERSION &&
++				    strncmp(candidate->name, identifier, sizeof(candidate->name)) == 0) {
++					if (found != NULL) {
++						panic("original corecrypto: more than one kmod_info");
++					}
++					found = candidate;
++				}
++			}
++		}
++		if (found == NULL || found->start == NULL) {
++			panic("original corecrypto: no kmod_info in its boot collection entry");
++		}
++		source_corecrypto14_original_kmod = found;
++	}
++	return source_corecrypto14_original_kmod;
++}
++
++kern_return_t
++source_corecrypto14_start_once(kmod_info_t *module, void *data)
++{
++	unsigned expected = 0;
++
++	if (module == NULL || module != source_corecrypto14_original()) {
++		panic("original corecrypto: unexpected module %p", module);
++	}
++	if (!__atomic_compare_exchange_n(&source_corecrypto14_original_state, &expected, 1, false,
++	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		if (expected == 1) {
++			panic("original corecrypto: recursive initialization");
++		}
++		return source_corecrypto14_status;
++	}
++	source_corecrypto14_status = module->start(module, data);
++	__atomic_store_n(&source_corecrypto14_original_state, source_corecrypto14_status == KERN_SUCCESS ? 2 : 3,
++	    __ATOMIC_RELEASE);
++	return source_corecrypto14_status;
++}
++
++static void
++source_corecrypto14_bootstrap(void)
++{
++	static kmod_info_t info = {
++		.info_version = KMOD_INFO_VERSION,
++		.name = "source-corecrypto14-evaluation",
++		.version = "14.0",
++	};
++	uint32_t mode = 0;
++
++	if (PE_parse_boot_argn("fips_mode", &mode, sizeof(mode)) && mode != 0) {
++		panic("source corecrypto verification requires complete default POST");
++	}
++	kmod_info_t *original = source_corecrypto14_original();
++	if (original != NULL) {
++		source_corecrypto14_status = source_corecrypto14_start_once(original, NULL);
++		if (source_corecrypto14_status != KERN_SUCCESS) {
++			panic("original corecrypto initialization failed: %d", source_corecrypto14_status);
++		}
++		return;
++	}
++	info.address = (vm_address_t)&_mh_execute_header;
++	source_corecrypto14_status = corecrypto_kext_start(&info, NULL);
++	if (source_corecrypto14_status != KERN_SUCCESS) {
++		panic("source corecrypto initialization failed: %d", source_corecrypto14_status);
++	}
++}
++/* PE_init_iokit hashes the platform UUID through the crypto KPIs before EARLY_BOOT runs. */
++STARTUP(SYSCTL, STARTUP_RANK_LAST, source_corecrypto14_bootstrap);
++#endif
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -557,8 +557,16 @@ SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t) trust_cache_rt_storage;
+ SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_storage;
+ 
+ /* Mutable part of the runtime */
+-TrustCacheMutableRuntime_t trust_cache_mut_rt_storage;
+-SECURITY_READ_ONLY_LATE(TrustCacheMutableRuntime_t*) trust_cache_mut_rt = &trust_cache_mut_rt_storage;
++/*
++ * The kernel only allocates this runtime; libTrustCache in AMFI owns its layout. Newer AMFI keeps
++ * two loadable lists here (the xnu-8796 header declares one), so reserve zeroed room past the
++ * declared type. trustCacheInitializeRuntime clears only the declared part; the rest stays zero.
++ */
++static struct {
++	TrustCacheMutableRuntime_t runtime;
++	uint64_t reserved[7];
++} trust_cache_mut_rt_reserved;
++SECURITY_READ_ONLY_LATE(TrustCacheMutableRuntime_t*) trust_cache_mut_rt = &trust_cache_mut_rt_reserved.runtime;
+ 
+ void
+ trust_cache_runtime_init(void)
