@@ -1,0 +1,109 @@
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -2230,6 +2230,7 @@
+ /*
+  * Timer definitions.
+  */
++#define CNTKCTL_EL1_EVNTIS       (1ull << 17)          /* ECV selects counter bits 8..23 */
+ #define CNTKCTL_EL1_PL0PTEN      (0x1 << 9)           /* 1: EL0 access to physical timer regs permitted */
+ #define CNTKCTL_EL1_PL0VTEN      (0x1 << 8)           /* 1: EL0 access to virtual timer regs permitted */
+ #define CNTKCTL_EL1_EVENTI_MASK  (0x000000f0)         /* Mask for bits describing which bit to use for triggering event stream */
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2375,7 +2375,15 @@
+ static inline uint64_t
+ speculative_timebase(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* The per-CPU wake offset must be sampled on both sides of the read.
++	 * Keep the compiler ordering without serializing the processor. */
++	uint64_t clock;
++	__asm__ volatile ("mrs %0, " KERNEL_CNTVCT_EL0 : "=r"(clock) :: "memory");
++	return clock;
++#else
+ 	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++#endif
+ }
+
+ /**
+@@ -2562,6 +2570,21 @@
+
+ 	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* PSCI and warm resets can leave a different event selector on each CPU.
++	 * EL0 may read the counters, but the kernel owns the timer controls. */
++	cntkctl &= ~(CNTKCTL_EL1_EVNTIS | CNTKCTL_EL1_EVENTI_MASK |
++	    CNTKCTL_EL1_PL0VTEN | CNTKCTL_EL1_PL0PTEN);
++	if (bit_index > 15) {
++		uint64_t mmfr0 = __builtin_arm_rsr64("ID_AA64MMFR0_EL1");
++		if ((mmfr0 & ID_AA64MMFR0_EL1_ECV_MASK) >= ID_AA64MMFR0_EL1_ECV_EN) {
++			cntkctl |= CNTKCTL_EL1_EVNTIS;
++			bit_index = MIN(bit_index, 23u) - 8;
++		} else {
++			bit_index = 15;
++		}
++	}
++#endif
+ 	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
+ 	cntkctl |= CNTKCTL_EL1_EVNTEN;
+ 	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
+@@ -2575,6 +2598,9 @@
+ 	}
+
+ 	__builtin_arm_wsr64(KERNEL_CNTKCTL_EL1, cntkctl);
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	__builtin_arm_isb(ISB_SY);
++#endif
+
+ #if HAS_APPLE_GENERIC_TIMER
+ 	/* Enable EL0 access to the ARM timebase registers too */
+@@ -2635,7 +2661,6 @@
+ {
+ 	/* Could fill in our own ops here, if we needed them */
+ 	uint64_t        ticks_per_sec, ticks_per_event, events_per_sec = 0;
+-	uint32_t        bit_index;
+
+ 	if (PE_parse_boot_argn("wfe_events_sec", &events_per_sec, sizeof(events_per_sec))) {
+ 		if (events_per_sec <= 0) {
+@@ -2647,36 +2672,10 @@
+ 		events_per_sec = USEC_PER_SEC;
+ 	}
+ 	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
+-	ticks_per_event = ticks_per_sec / events_per_sec;
+-
+-	/* Bit index of next power of two greater than ticks_per_event */
+-	bit_index = flsll(ticks_per_event) - 1;
+-	/* Round up to next power of two if ticks_per_event is initially power of two */
+-	if ((ticks_per_event & ((1 << bit_index) - 1)) != 0) {
+-		bit_index++;
+-	}
+-
+-	/*
+-	 * The timer can only trigger on rising or falling edge, not both; we don't
+-	 * care which we trigger on, but we do need to adjust which bit we are
+-	 * interested in to account for this.
+-	 *
+-	 * In particular, we set CNTKCTL_EL1.EVENTDIR to trigger events on the
+-	 * falling edge of the given bit. Therefore, we must decrement the bit index
+-	 * by one as when the bit before the one we care about makes a 1 -> 0
+-	 * transition, the bit we care about makes a 0 -> 1 transition.
+-	 *
+-	 * For example if we want an event generated every 8 ticks (if we calculated
+-	 * a bit_index of 3), we would want the event to be generated whenever the
+-	 * lower four bits of the counter transition from 0b0111 -> 0b1000. We can
+-	 * see that the bit at index 2 makes a falling transition in this scenario,
+-	 * so we would want EVENTI to be 2 instead of 3.
+-	 */
+-	if (bit_index != 0) {
+-		bit_index--;
+-	}
+-
+-	arm64_eventi = bit_index;
++	/* A falling edge at bit n occurs once every 2^(n+1) ticks.
++	 * Round the requested period up before selecting a power of two. */
++	ticks_per_event = ticks_per_sec / events_per_sec + (ticks_per_sec % events_per_sec != 0);
++	arm64_eventi = ticks_per_event <= 1 ? 0 : flsll(ticks_per_event - 1) - 1;
+ }
+
+ boolean_t

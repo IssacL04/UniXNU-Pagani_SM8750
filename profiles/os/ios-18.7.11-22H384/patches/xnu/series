@@ -8,6 +8,7 @@ pagani-shared-pac.patch
 pagani-vm-control.patch
 pagani-cache-geometry.patch
 arch:../../../patches/xnu/native-arch-timer-frequency.patch
+pagani-timer-events.patch
 pagani-verbose-console.patch
 pagani-gop-mapping.patch
 pagani-shared-region-pages.patch
