@@ -1,0 +1,202 @@
+--- a/osfmk/arm64/pac_asm.h
++++ b/osfmk/arm64/pac_asm.h
+@@ -45,6 +45,27 @@
+ 
+ 
+ /* BEGIN IGNORE CODESTYLE */
++
++#if HAS_NATIVE_PAC
++/* Same order in the boot bank and in task.native_pac_private. Neither
++ * the user nor the kernel uses the other domain's private keys. */
++.macro NATIVE_LOAD_PRIVATE_KEYS base, tmp
++	ldr		\tmp, [\base, #0]
++	msr		APIBKeyLo_EL1, \tmp
++	ldr		\tmp, [\base, #8]
++	msr		APIBKeyHi_EL1, \tmp
++	ldr		\tmp, [\base, #16]
++	msr		APDBKeyLo_EL1, \tmp
++	ldr		\tmp, [\base, #24]
++	msr		APDBKeyHi_EL1, \tmp
++	ldr		\tmp, [\base, #32]
++	msr		APGAKeyLo_EL1, \tmp
++	ldr		\tmp, [\base, #40]
++	msr		APGAKeyHi_EL1, \tmp
++	isb
++	mov		\tmp, xzr
++.endmacro
++#endif
+ 
+ /**
+  * REPROGRAM_JOP_KEYS
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -809,6 +809,66 @@
+ Lnative_pac_incompatible:
+ 	b		Lnative_pac_incompatible
+ Lnative_pac_cpu_ready:
++	adrp	x0, EXT(arm64_native_pac_private)@page
++	add		x0, x0, EXT(arm64_native_pac_private)@pageoff
++	cbnz	x21, Lnative_pac_load_private
++
++	// Only the boot CPU draws keys. RNDR reports success in NZCV.Z.
++	mrs		x1, ID_AA64ISAR0_EL1
++	ubfx	x1, x1, #60, #4
++	cbz		x1, Lnative_pac_incompatible
++	mov		x3, #0
++Lnative_pac_next_word:
++	mov		w2, #64
++Lnative_pac_read_rng:
++	mrs		x1, S3_3_C2_C4_0			// RNDR
++	b.ne	Lnative_pac_store_word
++	subs	w2, w2, #1
++	b.ne	Lnative_pac_read_rng
++	// Discard any partial bank. No key register has been changed.
++	stp		xzr, xzr, [x0]
++	stp		xzr, xzr, [x0, #16]
++	stp		xzr, xzr, [x0, #32]
++	b		Lnative_pac_incompatible
++Lnative_pac_store_word:
++	str		x1, [x0, x3, lsl #3]
++	add		x3, x3, #1
++	cmp		x3, #6
++	b.ne	Lnative_pac_next_word
++	// Publish after the bank reaches the point of coherency for warm resets.
++	dc		cvac, x0
++	add		x3, x0, #16
++	dc		cvac, x3
++	add		x3, x0, #32
++	dc		cvac, x3
++	dsb		sy
++	mov		w1, #1
++	add		x3, x0, #48
++	stlr	w1, [x3]
++	dc		cvac, x3
++	dsb		sy
++Lnative_pac_load_private:
++	add		x3, x0, #48
++	ldar	w1, [x3]
++	cmp		w1, #1
++	b.ne	Lnative_pac_incompatible
++	NATIVE_LOAD_PRIVATE_KEYS x0, x1
++	// Check each half before using this CPU for signed kernel state. Clear both
++	// scratch registers even on mismatch.
++.macro NATIVE_CHECK_KEY reg, offset
++	mrs		x1, \reg
++	ldr		x2, [x0, #\offset]
++	cmp		x1, x2
++	mov		x1, xzr
++	mov		x2, xzr
++	b.ne	Lnative_pac_incompatible
++.endmacro
++	NATIVE_CHECK_KEY APIBKeyLo_EL1, 0
++	NATIVE_CHECK_KEY APIBKeyHi_EL1, 8
++	NATIVE_CHECK_KEY APDBKeyLo_EL1, 16
++	NATIVE_CHECK_KEY APDBKeyHi_EL1, 24
++	NATIVE_CHECK_KEY APGAKeyLo_EL1, 32
++	NATIVE_CHECK_KEY APGAKeyHi_EL1, 40
+ #endif /* HAS_NATIVE_PAC */
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -108,6 +108,11 @@
+ int             pc_trace_cnt = PC_TRACE_BUF_SIZE;
+ int             debug_task;
+ 
++#if HAS_NATIVE_PAC
++/* The boot CPU fills three 128-bit keys before the first signed C frame.
++ * The publication word follows the keys at byte 48. */
++SECURITY_READ_ONLY_LATE(uint64_t) arm64_native_pac_private[7] __attribute__((aligned(64))) = {};
++#endif
+ SECURITY_READ_ONLY_LATE(bool) static_kernelcache = false;
+ 
+ TUNABLE(bool, restore_boot, "-restore", false);
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -632,6 +632,10 @@
+ 
+ 	/* Runtime security mitigations */
+ 	task_security_config_s security_config;
++#if HAS_NATIVE_PAC
++	/* Immutable after creation. Keep existing task member offsets intact. */
++	uint64_t native_pac_private[6];
++#endif
+ };
+ 
+ ZONE_DECLARE_ID(ZONE_ID_PROC_TASK, void *);
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -170,6 +170,11 @@
+ 	DECLARE("TH_IOTIER_OVERRIDE", offsetof(struct thread, iotier_override));
+ 
+ #if defined(HAS_APPLE_PAC)
++#if HAS_NATIVE_PAC
++	DECLARE("TH_THREAD_RO", offsetof(struct thread, t_tro));
++	DECLARE("THREAD_RO_TASK", offsetof(struct thread_ro, tro_task));
++	DECLARE("TASK_NATIVE_PRIVATE_KEYS", offsetof(struct task, native_pac_private));
++#endif
+ 	DECLARE("TASK_ROP_PID", offsetof(struct task, rop_pid));
+ 	DECLARE("TASK_JOP_PID", offsetof(struct task, jop_pid));
+ #endif /* defined(HAS_APPLE_PAC) */
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2773,6 +2773,15 @@
+ 	} else {
+ 		task->rop_pid = early_random();
+ 	}
++#if HAS_NATIVE_PAC
++	if (inherit && parent_task != kernel_task) {
++		memcpy(task->native_pac_private, parent_task->native_pac_private, sizeof(task->native_pac_private));
++	} else {
++		for (size_t i = 0; i < sizeof(task->native_pac_private) / sizeof(uint64_t); i++) {
++			task->native_pac_private[i] = early_random();
++		}
++	}
++#endif
+ }
+ 
+ /**
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -30,6 +30,9 @@
+ #include <arm64/machine_machdep.h>
+ #include <arm64/machine_routines_asm.h>
+ #include <arm64/proc_reg.h>
++#if HAS_NATIVE_PAC
++#include <arm64/pac_asm.h>
++#endif
+ #include <pexpert/arm64/board_config.h>
+ #include <mach/exception_types.h>
+ #include <mach_kdp.h>
+@@ -715,6 +718,11 @@
+ 
+ .macro EL0_64_VECTOR guest_label
+ 	stp		x0, x1, [sp, #-16]!					// Save x0 and x1 to the exception stack
++#if HAS_NATIVE_PAC
++	adrp	x0, EXT(arm64_native_pac_private)@page
++	add		x0, x0, EXT(arm64_native_pac_private)@pageoff
++	NATIVE_LOAD_PRIVATE_KEYS x0, x1
++#endif
+ #if __ARM_KERNEL_PROTECT__
+ 	mov		x18, #0 						// Zero x18 to avoid leaking data to user SS
+ #endif
+@@ -1621,6 +1629,19 @@
+ 
+ 	/* Restore arm_saved_state64 */
+ 
++#if HAS_NATIVE_PAC
++	// Only a verified EL0 return uses task keys. Do this after authenticating
++	// the saved state and before restoring the user's scratch registers.
++	mrs		x1, SPSR_EL1
++	tbnz	x1, PSR64_MODE_EL_SHIFT, Lnative_pac_return_to_kernel
++	mrs		x1, TPIDR_EL1
++	ldr		x1, [x1, TH_THREAD_RO]
++	ldr		x1, [x1, THREAD_RO_TASK]
++	add		x1, x1, #TASK_NATIVE_PRIVATE_KEYS
++	NATIVE_LOAD_PRIVATE_KEYS x1, x2
++Lnative_pac_return_to_kernel:
++#endif
++
+ 	// Skip x0, x1 - we're using them
+ 	ldp		x2, x3, [x0, SS64_X2]
+ 	ldp		x4, x5, [x0, SS64_X4]

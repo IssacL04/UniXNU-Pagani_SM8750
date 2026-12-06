@@ -3,6 +3,7 @@ arch:../../../patches/xnu/native-4k-bootstrap-capacity.patch
 pagani-bootstrap-window.patch
 pagani-fileset-rebase.patch
 pagani-pauth-features.patch
+pagani-private-pac.patch
 pagani-vm-control.patch
 pagani-cache-geometry.patch
 arch:../../../patches/xnu/native-arch-timer-frequency.patch
