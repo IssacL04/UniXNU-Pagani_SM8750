@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import uuid
 
-from kernel_target import TRIPLE, check_object
+from kernel_target import KERNEL_CONFIG, OBJ_SUBDIR, TRIPLE, check_object
 from iofamily_abi import object_slots, match_donor
 from fileset_emit import prelink_info
 from kc_image import Image, LC_SYMTAB
@@ -95,7 +95,7 @@ def build_family(work, source, headers):
                     *xnu_includes, '-F', TREE / '.cache/fakeroot/System/Library/Frameworks',
                     '-I', sdk / 'usr/include', '-isysroot', sdk, '-x', 'c++', '-std=gnu++2b',
                     '-D__IIG=1', '-DDRIVERKIT_PRIVATE=1', '-DTARGET_OS_DRIVERKIT=1'], check=True)
-    record = TREE / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+    record = TREE / 'build/xnu/ios-obj' / OBJ_SUBDIR / 'iokit' / KERNEL_CONFIG / 'IOPlatformExpert.cpo.json'
     record = json.loads(record.read_text().strip().rstrip(','))
     compile_command = runpy.run_path(str(TREE / 'scripts/build-arm-platform.py'))['compile_command']
     layout = work / 'storage-layout.h'

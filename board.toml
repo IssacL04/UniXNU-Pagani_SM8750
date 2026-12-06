@@ -187,6 +187,7 @@ archives = [
 
 [os_overrides."ios-18.7.11-22H384".kernel.prelink]
 tool = "kits/XnuPrelink/emit_prelink.py"
+kernel = "build/xnu/ios-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.unstripped.noctf"
 kernelcache_sha256 = "557ccde6e0a233594a7328df5177a77c2976e23e4c5dbb6132829bc0ed50fb70"
 early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff009083bcc"
 # Only explicit roots retain their IOKit matching personalities.

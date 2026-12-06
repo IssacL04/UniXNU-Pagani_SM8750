@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import uuid
 
-from kernel_target import TRIPLE, check_object
+from kernel_target import KERNEL_CONFIG, OBJ_SUBDIR, TRIPLE, check_object
 
 TREE = Path(__file__).resolve().parents[1]
 BUILD = TREE / 'build'
@@ -60,7 +60,7 @@ def package(work, archive):
     bundle_tmp.write_bytes(bundle)
     bundle_tmp.replace(archive.parent / 'root-policies.bin')
 
-    recipe = TREE / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+    recipe = TREE / 'build/xnu/ios-obj' / OBJ_SUBDIR / 'iokit' / KERNEL_CONFIG / 'IOPlatformExpert.cpo.json'
     record = json.loads(recipe.read_text().strip().rstrip(','))
     data = [
         '.section __DATA_CONST,__const',

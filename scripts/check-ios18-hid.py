@@ -14,7 +14,7 @@ import tempfile
 from iofamily_abi import match_donor, object_slots, match_user_client_dispatch
 from fileset_emit import prelink_info
 from kc_image import Image
-from kernel_target import TRIPLE, check_object
+from kernel_target import KERNEL_CONFIG, OBJ_SUBDIR, TRIPLE, check_object
 
 TREE = Path(__file__).resolve().parents[1]
 FIXTURES = TREE / 'scripts/fixtures'
@@ -72,7 +72,7 @@ def compile_hid(work, hid, graphics, inputs, device, sensors):
                         '-isysroot', sdk, '-x', 'c++', '-std=gnu++2b', '-D__IIG=1',
                         '-DDRIVERKIT_PRIVATE=1', '-DTARGET_OS_DRIVERKIT=1'], check=True)
         dispatch.append(impl)
-    objdir = TREE / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+    objdir = TREE / 'build/xnu/ios-obj' / OBJ_SUBDIR
     compile_command = runpy.run_path(str(TREE / 'scripts/build-arm-platform.py'))['compile_command']
     spi = TREE / 'drivers/QcomGeniSpi'
     system = hid / 'IOHIDSystem'
@@ -96,12 +96,12 @@ def compile_hid(work, hid, graphics, inputs, device, sensors):
     layout.write_text(''.join(f'#include <IOKit/hid/{name}.h>\nstatic_assert(sizeof({name}) == {size});\n'
                               for name, size in {**ELEMENT_SIZES, 'IOHIDEventSource': 72}.items()))
     for recipe, sources in (
-            ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
+            (f'iokit/{KERNEL_CONFIG}/IOPlatformExpert.cpo.json',
              [inputs / 'PaganiButtons.cpp', inputs / 'PaganiTouch.cpp', inputs / 'PaganiGeniTouchController.cpp',
               sensors / 'PaganiMotionDevice.cpp', sensors / 'PaganiMotionSession.cpp', sensors / 'PaganiMotionHub.cpp', sensors / 'PaganiSensorFiles.cpp',
               FIXTURES / 'pagani-hid-abi.cpp',
               *elements, *dispatch, *device_sources]),
-            ('bsd/DEVELOPMENT/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
+            (f'bsd/{KERNEL_CONFIG}/ah_core.o.json', [inputs / 'S3910.c', inputs / 'S3910Geni.c', spi / 'GeniSpi.c',
                                                 *(sensors / (name + '.c') for name in (*MOTION_CORE, 'SensorsPack', 'SensorsRpc')), *parser_sources, debug])):
         record = json.loads((objdir / recipe).read_text().strip().rstrip(','))
         for source in sources:
