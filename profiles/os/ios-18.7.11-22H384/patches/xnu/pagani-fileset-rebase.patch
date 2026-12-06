@@ -1,0 +1,25 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -255,7 +255,10 @@ arm_slide_rebase_and_sign_image(void)
+ 		 * (as the HIB segment does on x86).
+ 		 */
+ 		const void *collection_base_pointers[KCNumKinds] = {[0] = kc_mh, };
+-		kernel_collection_slide((struct mach_header_64 *)kc_mh, collection_base_pointers);
++		if (kernel_collection_slide((struct mach_header_64 *)kc_mh, collection_base_pointers) != 0) {
++			/* The primary collection is only partly fixed up; panic is not callable yet. */
++			__builtin_trap();
++		}
+ 
+ 		PE_set_kc_header(KCKindPrimary, kc_mh, slide);
+ 
+@@ -315,7 +318,9 @@ arm_auxkc_init(void *mh, void *base)
+ 	/* rebase and sign jops */
+ 	const void *collection_base_pointers[KCNumKinds];
+ 	memcpy(collection_base_pointers, PE_get_kc_base_pointers(), sizeof(collection_base_pointers));
+-	kernel_collection_slide((struct mach_header_64 *)akc_mh, collection_base_pointers);
++	if (kernel_collection_slide((struct mach_header_64 *)akc_mh, collection_base_pointers) != 0) {
++		panic("Auxiliary kernel collection chained fixups failed");
++	}
+ 
+ 	kernel_collection_adjust_mh_addrs((struct mach_header_64 *)akc_mh, slide, false,
+ 	    (uintptr_t *)&segLOWESTAuxKC, (uintptr_t *)&segHIGHESTAuxKC, (uintptr_t *)&segLOWESTROAuxKC,
