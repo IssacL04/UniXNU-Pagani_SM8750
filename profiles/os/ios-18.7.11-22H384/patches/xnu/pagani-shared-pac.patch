@@ -1,0 +1,462 @@
+--- /dev/null
++++ b/osfmk/arm64/native_pac.h
+@@ -0,0 +1,17 @@
++#ifndef _ARM64_NATIVE_PAC_H_
++#define _ARM64_NATIVE_PAC_H_
++
++/* Zero is the pager's unsigned sentinel. This id selects the default
++ * user group. The actual keys are derived from an independent boot secret. */
++#define NATIVE_PAC_DEFAULT_REGION 1
++
++struct native_pac_boot_keys {
++	uint64_t private_keys[6];
++	uint64_t address[4];
++	uint64_t region_secret[4];
++	uint64_t ready;
++};
++extern struct native_pac_boot_keys arm64_native_pac_boot;
++void ml_native_derive_region_keys(uint64_t region, uint64_t keys[4]);
++
++#endif
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -72,6 +72,9 @@
+ #include <libkern/kernel_mach_header.h>
+ #include <libkern/stack_protector.h>
+ #include <libkern/section_keywords.h>
++#if HAS_NATIVE_PAC
++#include <arm64/native_pac.h>
++#endif
+ #include <san/kasan.h>
+ #include <sys/kdebug.h>
+ 
+@@ -109,9 +112,8 @@
+ int             debug_task;
+ 
+ #if HAS_NATIVE_PAC
+-/* The boot CPU fills three 128-bit keys before the first signed C frame.
+- * The publication word follows the keys at byte 48. */
+-SECURITY_READ_ONLY_LATE(uint64_t) arm64_native_pac_private[7] __attribute__((aligned(64))) = {};
++/* Published by the boot CPU before the first signed C frame. */
++SECURITY_READ_ONLY_LATE(struct native_pac_boot_keys) arm64_native_pac_boot __attribute__((aligned(64))) = {};
+ #endif
+ SECURITY_READ_ONLY_LATE(bool) static_kernelcache = false;
+ 
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -94,6 +94,9 @@
+ #include <arm/pmap/pmap_data.h>
+ #endif /* XNU_MONITOR */
+ #include <kern/debug.h>
++#if HAS_NATIVE_PAC
++#include <arm64/native_pac.h>
++#endif
+ 
+ /*
+  * genassym.c is used to produce an
+@@ -171,6 +174,9 @@
+ 
+ #if defined(HAS_APPLE_PAC)
+ #if HAS_NATIVE_PAC
++	DECLARE("TH_NATIVE_REGION_KEYS", offsetof(struct thread, native_pac_region_keys));
++	DECLARE("NATIVE_PAC_BOOT_A", offsetof(struct native_pac_boot_keys, address));
++	DECLARE("NATIVE_PAC_BOOT_READY", offsetof(struct native_pac_boot_keys, ready));
+ 	DECLARE("TH_THREAD_RO", offsetof(struct thread, t_tro));
+ 	DECLARE("THREAD_RO_TASK", offsetof(struct thread_ro, tro_task));
+ 	DECLARE("TASK_NATIVE_PRIVATE_KEYS", offsetof(struct task, native_pac_private));
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -1055,6 +1055,10 @@
+ 	 * Modified under exclaves_collect_mtx. */
+ 	queue_chain_t th_exclaves_inspection_queue_kperf;
+ #endif /* CONFIG_EXCLAVES */
++#if HAS_NATIVE_PAC
++	/* Set with machine.jop_pid before the thread returns to userspace. */
++	uint64_t native_pac_region_keys[4];
++#endif
+ };
+ 
+ #define ith_receive         saved.receive
+--- a/osfmk/arm64/pac_asm.h
++++ b/osfmk/arm64/pac_asm.h
+@@ -47,6 +47,19 @@
+ /* BEGIN IGNORE CODESTYLE */
+ 
+ #if HAS_NATIVE_PAC
++.macro NATIVE_LOAD_ADDRESS_KEYS base, tmp
++	ldr		\tmp, [\base, #0]
++	msr		APIAKeyLo_EL1, \tmp
++	ldr		\tmp, [\base, #8]
++	msr		APIAKeyHi_EL1, \tmp
++	ldr		\tmp, [\base, #16]
++	msr		APDAKeyLo_EL1, \tmp
++	ldr		\tmp, [\base, #24]
++	msr		APDAKeyHi_EL1, \tmp
++	isb
++	mov		\tmp, xzr
++.endmacro
++
+ /* Same order in the boot bank and in task.native_pac_private. Neither
+  * the user nor the kernel uses the other domain's private keys. */
+ .macro NATIVE_LOAD_PRIVATE_KEYS base, tmp
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -809,8 +809,8 @@
+ Lnative_pac_incompatible:
+ 	b		Lnative_pac_incompatible
+ Lnative_pac_cpu_ready:
+-	adrp	x0, EXT(arm64_native_pac_private)@page
+-	add		x0, x0, EXT(arm64_native_pac_private)@pageoff
++	adrp	x0, EXT(arm64_native_pac_boot)@page
++	add		x0, x0, EXT(arm64_native_pac_boot)@pageoff
+ 	cbnz	x21, Lnative_pac_load_private
+ 
+ 	// Only the boot CPU draws keys. RNDR reports success in NZCV.Z.
+@@ -826,33 +826,40 @@
+ 	subs	w2, w2, #1
+ 	b.ne	Lnative_pac_read_rng
+ 	// Discard any partial bank. No key register has been changed.
+-	stp		xzr, xzr, [x0]
+-	stp		xzr, xzr, [x0, #16]
+-	stp		xzr, xzr, [x0, #32]
++	mov		x3, #0
++Lnative_pac_clear_partial:
++	str		xzr, [x0, x3]
++	add		x3, x3, #8
++	cmp		x3, #NATIVE_PAC_BOOT_READY
++	b.ne	Lnative_pac_clear_partial
+ 	b		Lnative_pac_incompatible
+ Lnative_pac_store_word:
+-	str		x1, [x0, x3, lsl #3]
+-	add		x3, x3, #1
+-	cmp		x3, #6
++	str		x1, [x0, x3]
++	add		x3, x3, #8
++	cmp		x3, #NATIVE_PAC_BOOT_READY
+ 	b.ne	Lnative_pac_next_word
+ 	// Publish after the bank reaches the point of coherency for warm resets.
+-	dc		cvac, x0
+-	add		x3, x0, #16
++	mov		x3, x0
++	add		x2, x0, #NATIVE_PAC_BOOT_READY
++Lnative_pac_clean_bank:
+ 	dc		cvac, x3
+-	add		x3, x0, #32
+-	dc		cvac, x3
++	add		x3, x3, #16
++	cmp		x3, x2
++	b.lo	Lnative_pac_clean_bank
+ 	dsb		sy
+ 	mov		w1, #1
+-	add		x3, x0, #48
++	mov		x3, x2
+ 	stlr	w1, [x3]
+ 	dc		cvac, x3
+ 	dsb		sy
+ Lnative_pac_load_private:
+-	add		x3, x0, #48
++	add		x3, x0, #NATIVE_PAC_BOOT_READY
+ 	ldar	w1, [x3]
+ 	cmp		w1, #1
+ 	b.ne	Lnative_pac_incompatible
+ 	NATIVE_LOAD_PRIVATE_KEYS x0, x1
++	add		x3, x0, #NATIVE_PAC_BOOT_A
++	NATIVE_LOAD_ADDRESS_KEYS x3, x1
+ 	// Check each half before using this CPU for signed kernel state. Clear both
+ 	// scratch registers even on mismatch.
+ .macro NATIVE_CHECK_KEY reg, offset
+@@ -869,6 +876,11 @@
+ 	NATIVE_CHECK_KEY APDBKeyHi_EL1, 24
+ 	NATIVE_CHECK_KEY APGAKeyLo_EL1, 32
+ 	NATIVE_CHECK_KEY APGAKeyHi_EL1, 40
++	mov		x0, x3
++	NATIVE_CHECK_KEY APIAKeyLo_EL1, 0
++	NATIVE_CHECK_KEY APIAKeyHi_EL1, 8
++	NATIVE_CHECK_KEY APDAKeyLo_EL1, 16
++	NATIVE_CHECK_KEY APDAKeyHi_EL1, 24
+ #endif /* HAS_NATIVE_PAC */
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -719,9 +719,11 @@
+ .macro EL0_64_VECTOR guest_label
+ 	stp		x0, x1, [sp, #-16]!					// Save x0 and x1 to the exception stack
+ #if HAS_NATIVE_PAC
+-	adrp	x0, EXT(arm64_native_pac_private)@page
+-	add		x0, x0, EXT(arm64_native_pac_private)@pageoff
++	adrp	x0, EXT(arm64_native_pac_boot)@page
++	add		x0, x0, EXT(arm64_native_pac_boot)@pageoff
+ 	NATIVE_LOAD_PRIVATE_KEYS x0, x1
++	add		x0, x0, #NATIVE_PAC_BOOT_A
++	NATIVE_LOAD_ADDRESS_KEYS x0, x1
+ #endif
+ #if __ARM_KERNEL_PROTECT__
+ 	mov		x18, #0 						// Zero x18 to avoid leaking data to user SS
+@@ -1635,6 +1637,8 @@
+ 	mrs		x1, SPSR_EL1
+ 	tbnz	x1, PSR64_MODE_EL_SHIFT, Lnative_pac_return_to_kernel
+ 	mrs		x1, TPIDR_EL1
++	add		x3, x1, #TH_NATIVE_REGION_KEYS
++	NATIVE_LOAD_ADDRESS_KEYS x3, x2
+ 	ldr		x1, [x1, TH_THREAD_RO]
+ 	ldr		x1, [x1, THREAD_RO_TASK]
+ 	add		x1, x1, #TASK_NATIVE_PRIVATE_KEYS
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -60,6 +60,11 @@
+ #include <kern/coalition.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/board_config.h>
++#if HAS_NATIVE_PAC
++#include <arm64/native_pac.h>
++#include <corecrypto/cchkdf.h>
++#include <corecrypto/ccsha2.h>
++#endif
+ 
+ #include <IOKit/IOPlatformExpert.h>
+ #if HIBERNATION
+@@ -2801,6 +2806,20 @@
+ 	}
+ }
+ 
++static uint64_t
++ml_unused_jop_pid(void)
++{
++#if HAS_NATIVE_PAC
++	uint64_t region;
++	do {
++		region = early_random();
++	} while (region == 0 || region == NATIVE_PAC_DEFAULT_REGION);
++	return region;
++#else
++	return early_random();
++#endif
++}
++
+ void
+ ml_task_set_jop_pid_from_shared_region(task_t task, boolean_t disable_user_jop)
+ {
+@@ -2816,7 +2835,7 @@
+ 	 * through, and this task is in the middle of dying with SIGKILL anyway.
+ 	 */
+ 	if (__improbable(!sr)) {
+-		task->jop_pid = early_random();
++		task->jop_pid = ml_unused_jop_pid();
+ 		return;
+ 	}
+ 	vm_shared_region_deallocate(sr);
+@@ -2829,15 +2848,36 @@
+ 	if (task->shared_region_id != NULL) {
+ 		task->jop_pid = shared_region_find_key(task->shared_region_id);
+ 	} else {
+-		task->jop_pid = early_random();
++		task->jop_pid = ml_unused_jop_pid();
+ 	}
+ 	task_unlock(task);
+ }
+ 
++#if HAS_NATIVE_PAC
++void
++ml_native_derive_region_keys(uint64_t region, uint64_t keys[4])
++{
++	/* The secret is independent of the five architectural keys. Each
++	 * 32-byte expansion supplies one IA and one DA key for this region. */
++	const struct {
++		char label[16];
++		uint64_t region;
++	} info = { "XNU user PAC v1", region };
++	static_assert(sizeof(info) == 24);
++	if (cchkdf_expand(&ccsha256_ltc_di, sizeof(arm64_native_pac_boot.region_secret),
++	    arm64_native_pac_boot.region_secret, sizeof(info), &info, 4 * sizeof(*keys), keys) != 0) {
++		panic("Unable to derive shared-region PAC keys");
++	}
++}
++#endif
++
+ void
+ ml_thread_set_jop_pid(thread_t thread, task_t task)
+ {
+ 	thread->machine.jop_pid = task->jop_pid;
++#if HAS_NATIVE_PAC
++	ml_native_derive_region_keys(thread->machine.jop_pid, thread->native_pac_region_keys);
++#endif
+ }
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -393,7 +393,7 @@
+ 	thread->machine.exception_trace_code = 0;
+ #if defined(HAS_APPLE_PAC)
+ 	thread->machine.rop_pid = task->rop_pid;
+-	thread->machine.jop_pid = task->jop_pid;
++	ml_thread_set_jop_pid(thread, task);
+ 	if (task->disable_user_jop) {
+ 		thread->machine.arm_machine_flags |= ARM_MACHINE_THREAD_DISABLE_USER_JOP;
+ 	}
+--- a/osfmk/arm/machine_routines_apple.c
++++ b/osfmk/arm/machine_routines_apple.c
+@@ -189,6 +189,9 @@
+ #endif /* __arm64__ */
+ 
+ #if HAS_APPLE_PAC
++#if HAS_NATIVE_PAC
++#include <arm64/native_pac.h>
++#endif
+ 
+ #if HAS_PARAVIRTUALIZED_PAC
+ static uint64_t vmapple_default_rop_pid;
+@@ -241,6 +244,8 @@
+ #if HAS_PARAVIRTUALIZED_PAC
+ 	vmapple_pac_get_default_keys();
+ 	return vmapple_default_jop_pid;
++#elif HAS_NATIVE_PAC
++	return NATIVE_PAC_DEFAULT_REGION;
+ #else
+ 	return 0;
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -56,6 +56,9 @@
+ #include <vm/vm_pageout_xnu.h>
+ #include <vm/vm_protos_internal.h>
+ #include <vm/vm_shared_region_internal.h>
++#if HAS_NATIVE_PAC
++#include <arm64/native_pac.h>
++#endif
+ #include <vm/vm_ubc.h>
+ #include <vm/vm_page_internal.h>
+ #include <vm/vm_object_internal.h>
+@@ -172,7 +175,11 @@
+ 
+ 	do {
+ 		read_random(&key, sizeof key);
++#if HAS_NATIVE_PAC
++	} while (key == 0 || key == NATIVE_PAC_DEFAULT_REGION);
++#else
+ 	} while (key == 0);
++#endif
+ 	return key;
+ }
+ #endif /* __has_feature(ptrauth_calls) */
+--- a/osfmk/arm/cpu_data_internal.h
++++ b/osfmk/arm/cpu_data_internal.h
+@@ -287,6 +287,12 @@
+ 	uint64_t cpm_reg_paddr;
+ #endif
+ 
++#if HAS_NATIVE_PAC
++	/* Wired CPU-local cache, accessed with exceptions masked. */
++	uint64_t native_pac_region;
++	uint64_t native_pac_region_keys[4];
++	bool native_pac_region_valid;
++#endif
+ } cpu_data_t;
+ 
+ extern  cpu_data_entry_t                CpuDataEntries[MAX_CPUS];
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -83,6 +83,9 @@
+ #include <arm/trap_internal.h>
+ 
+ #include <arm64/proc_reg.h>
++#if HAS_NATIVE_PAC
++#include <arm64/native_pac.h>
++#endif
+ #include <pexpert/arm64/boot.h>
+ #if !defined(ARM64_BOARD_CONFIG_BCM2837)
+ #include <arm64/ppl/sart.h>
+@@ -9506,6 +9509,42 @@
+ }
+ 
+ #if HAS_APPLE_PAC
++#if HAS_NATIVE_PAC
++/*
++ * Use the pager's region even when the calling thread belongs to another
++ * task. Keep all memory access and C code outside the register switch.
++ * The caller masks exceptions for the CPU-local cache and the operation.
++ */
++static void *
++pmap_sign_native_region_ptr(void *value, ptrauth_key key, uint64_t discriminator, uint64_t region)
++{
++	cpu_data_t *cpu = getCpuDatap();
++	if (!cpu->native_pac_region_valid || cpu->native_pac_region != region) {
++		ml_native_derive_region_keys(region, cpu->native_pac_region_keys);
++		cpu->native_pac_region = region;
++		cpu->native_pac_region_valid = true;
++	}
++	const uint64_t *user = cpu->native_pac_region_keys;
++	const uint64_t *kernel = arm64_native_pac_boot.address;
++#define SIGN_REGION_ADDRESS(instruction, reg, i) \
++	asm volatile ("msr " reg "KeyLo_EL1, %[ulo]\n" \
++	              "msr " reg "KeyHi_EL1, %[uhi]\n" \
++	              "isb\n" instruction " %[value], %[disc]\n" \
++	              "msr " reg "KeyLo_EL1, %[klo]\n" \
++	              "msr " reg "KeyHi_EL1, %[khi]\nisb" \
++	    : [value] "+&r"(value) \
++	    : [disc] "r"(discriminator), [ulo] "r"(user[i]), [uhi] "r"(user[i + 1]), \
++	      [klo] "r"(kernel[i]), [khi] "r"(kernel[i + 1]) : "memory")
++	if (key == ptrauth_key_asia) {
++		SIGN_REGION_ADDRESS("pacia", "APIA", 0);
++	} else {
++		SIGN_REGION_ADDRESS("pacda", "APDA", 2);
++	}
++#undef SIGN_REGION_ADDRESS
++	return value;
++}
++#endif
++
+ void *
+ pmap_sign_user_ptr_internal(void *value, ptrauth_key key, uint64_t discriminator, uint64_t jop_key)
+ {
+@@ -9516,6 +9555,9 @@
+ 	void *res = NULL;
+ 	uint64_t current_intr_state = pmap_interrupts_disable();
+ 
++#if HAS_NATIVE_PAC
++	res = pmap_sign_native_region_ptr(value, key, discriminator, jop_key);
++#else
+ 	uint64_t saved_jop_state = ml_enable_user_jop_key(jop_key);
+ 
+ 	__compiler_materialize_and_prevent_reordering_on(value);
+@@ -9532,6 +9574,7 @@
+ 	__compiler_materialize_and_prevent_reordering_on(res);
+ 
+ 	ml_disable_user_jop_key(jop_key, saved_jop_state);
++#endif
+ 
+ 	pmap_interrupts_restore(current_intr_state);
+ 
+@@ -9554,11 +9597,20 @@
+ 	void *res = NULL;
+ 	uint64_t current_intr_state = pmap_interrupts_disable();
+ 
++#if HAS_NATIVE_PAC
++	/* Match XNU's non-trapping FPAC auth contract. An invalid user
++	 * pointer is poisoned only after the kernel keys are restored. */
++	void *plain = key == ptrauth_key_asia ? ptrauth_strip(value, ptrauth_key_asia) :
++	    ptrauth_strip(value, ptrauth_key_asda);
++	void *signed_value = pmap_sign_native_region_ptr(plain, key, discriminator, jop_key);
++	res = signed_value == value ? plain : ml_poison_ptr(plain, key);
++#else
+ 	uint64_t saved_jop_state = ml_enable_user_jop_key(jop_key);
+ 	__compiler_materialize_and_prevent_reordering_on(value);
+ 	res = ml_auth_ptr_unchecked(value, key, discriminator);
+ 	__compiler_materialize_and_prevent_reordering_on(res);
+ 	ml_disable_user_jop_key(jop_key, saved_jop_state);
++#endif
+ 
+ 	pmap_interrupts_restore(current_intr_state);
+ 
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -78,7 +78,7 @@
+ 	COPYIO_RECOVER_TABLE_SYM	copyio_recover_table
+ 
+ 
+-#if defined(HAS_APPLE_PAC)
++#if defined(HAS_APPLE_PAC) && !HAS_NATIVE_PAC
+ 
+ 
+ .macro LOAD_CPU_JOP_KEY	dst, tmp

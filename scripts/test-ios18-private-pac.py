@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise PKX110 reset, task creation and exception key switches from the Darwin 24 build."""
 import argparse
+import hmac
 import json
 from pathlib import Path
 import os
@@ -12,20 +13,19 @@ import subprocess
 import sys
 import tempfile
 
-from unicorn import UC_HOOK_CODE
 from unicorn import arm64_const as arm
+
+from fixtures.ios18_pac_reset import ADDRESS, PRIVATE, NativePacReset, execute, read_keys
 
 SCRIPTS = Path(__file__).resolve().parent
 REG = (arm.UC_ARM64_REG_X0, arm.UC_ARM64_REG_X1, arm.UC_ARM64_REG_X2, arm.UC_ARM64_REG_X3)
-PRIVATE = ((1, 2), (1, 3), (2, 2), (2, 3), (3, 0), (3, 1))
-PUBLIC = ((1, 0), (1, 1), (2, 0), (2, 1))
 DATA = 0x4000000
 TASK, OTHER, CHILD, ROOT, KCHILD = (DATA + n * 0x2000 for n in range(5))
 THREAD, TRO, ENTROPY = DATA + 0xa000, DATA + 0xb000, DATA + 0xc000
 OPERANDS = (0x2468, 0x34568, 0x12908, 0x719a)
 
 
-def build_fixture(tree, work):
+def build_fixture(tree, work, page_fixture=None):
     sys.path.insert(0, str(tree / 'kits/XnuPrelink'))
     from kc_image import Image
     objects = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT'
@@ -35,46 +35,50 @@ def build_fixture(tree, work):
     subprocess.run([clang, '-target', 'arm64e-apple-ios18.0', '-x', 'assembler-with-cpp', '-mkernel', '-c',
                     SCRIPTS / 'fixtures/ios18-private-pac.s', '-o', fixture], check=True)
     assert struct.unpack_from('<I', fixture.read_bytes(), 8)[0] == 0xc0000002
+    sys.path.insert(0, str(tree / 'scripts'))
+    compile_command = runpy.run_path(str(tree / 'scripts/build-arm-platform.py'))['compile_command']
+    digest = work / 'digest.o'
+    record = json.loads((objects / 'ccsha256_ltc_di.o.json').read_text().strip().rstrip(','))
+    subprocess.run([*compile_command(record, SCRIPTS / 'fixtures/ios18-pac-digest.c', digest),
+                    '-Wno-missing-include-dirs', '-Wno-unsafe-buffer-usage'], cwd=record['directory'], check=True)
+    page_objects = page_fixture(tree, work) if page_fixture else []
     binary = work / 'private-keys'
     ld = Path(os.environ.get('UNIXNU_TOOLCHAIN', '/opt/unixnu-linux')) / 'CommandLineTools/usr/bin/ld'
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'ios', '18.0', '18.0', '-kext',
                     '-undefined', 'dynamic_lookup', '-o', binary,
-                    *(objects / f'{name}.o' for name in ('start', 'locore', 'arm_init', 'machine_routines')),
-                    fixture], check=True)
+                    *(objects / f'{name}.o' for name in (
+                        'start', 'locore', 'arm_init', 'machine_routines', 'machine_routines_apple', 'pmap', 'vm_shared_region_pager',
+                        'cchkdf', 'cchmac', 'cchmac_init', 'cchmac_update', 'cchmac_final', 'ccdigest_init',
+                        'ccdigest_update', 'ccdigest_final_64be', 'ccsha256_ltc_di', 'ccsha256_initial_state',
+                        'ccsha256_ltc_compress', 'ccsha256_K', 'cc_clear', 'cc_dit', 'memset_s', 'bcopy', 'bzero')),
+                    objects.parents[1] / 'libkern/DEVELOPMENT/stack_protector.o', digest, fixture, *page_objects], check=True)
     dis = subprocess.check_output(['llvm-objdump', '--macho', '-d', '--no-show-raw-insn', binary], text=True)
     asm = (objects / 'assym.s').read_text()
     offsets = {name: int(re.search(r'^#define ' + name + r' (\d+)$', asm, re.M)[1])
-               for name in ('TH_THREAD_RO', 'THREAD_RO_TASK', 'TASK_NATIVE_PRIVATE_KEYS', 'SS64_X0', 'SS64_SP')}
+               for name in ('TH_THREAD_RO', 'THREAD_RO_TASK', 'TASK_NATIVE_PRIVATE_KEYS', 'TASK_JOP_PID', 'TH_NATIVE_REGION_KEYS',
+                            'TH_JOP_PID', 'ACT_CPUDATAP', 'NATIVE_PAC_BOOT_READY', 'SS64_X0', 'SS64_SP')}
     return Image(binary.read_bytes()), dis, offsets
-
-
-def read_keys(cpu, regs):
-    return tuple(cpu.cpr_read(3, 0, 2, crm, op2) for crm, op2 in regs)
 
 
 def words(values):
     return struct.pack('<' + 'Q' * len(values), *values)
 
 
-def run(tree):
+def region_keys(secret, identifier):
+    info = struct.pack('<16sQ', b'XNU user PAC v1', identifier)
+    return hmac.digest(words(secret), info + bytes((1,)), 'sha256')
+
+
+def run(tree, *, page_fixture=None, page_check=None):
     common = runpy.run_path(str(SCRIPTS / 'test-ios18-kc-rebase.py'))
     locate = common['instruction']
     with tempfile.TemporaryDirectory() as directory:
-        image, dis, offsets = build_fixture(tree, Path(directory))
+        image, dis, offsets = build_fixture(tree, Path(directory), page_fixture)
     syms = {name: a for a, names in image.symbols().items() for name in names}
-    bank = syms['_arm64_native_pac_private']
+    bank = syms['_arm64_native_pac_boot']
     stack = common['STACK'] + 0x8000
     stop = common['STACK'] + 4096
-    rng, = locate(dis, r'mrs\s+x1, (?:S3_3_C2_C4_0|RNDR)')
-    reset_code = dis[:dis.index(f'{rng:x}:')]
-    feature = int(re.findall(r'^\s*([0-9a-f]+):\s+mrs\s+x1, ID_AA64ISAR0_EL1$', reset_code, re.M)[-1], 16)
-    halt = int(re.findall(r'^\s*([0-9a-f]+):\s+b\s+0x\1$', reset_code, re.M)[-1], 16)
-    # The boot bank address is loaded before the warm-reset branch immediately ahead of ISAR0.
-    begin = int(re.findall(r'^\s*([0-9a-f]+):\s+adrp\s+x0, .*$', reset_code, re.M)[-1], 16)
-    reads = [int(pc, 16) for pc in re.findall(r'^\s*([0-9a-f]+):\s+mrs\s+x1, AP(?:IB|DB|GA)Key(?:Lo|Hi)_EL1$', dis, re.M)]
-    assert len(reads) == 6
-    last_check = dis[dis.index(f'{reads[-1]:x}:'):]
-    boot_end = int(re.search(r'^\s*([0-9a-f]+):\s+b.ne\s+' + hex(halt) + '$', last_check, re.M)[1], 16) + 4
+    reset = NativePacReset(dis).run
     returning, = locate(dis, r'msr\s+APIBKeyLo_EL1, x2')
     ret_prefix = dis[:dis.index(f'{returning:x}:')]
     ret_begin = int(re.findall(r'^\s*([0-9a-f]+):\s+mrs\s+x1, SPSR_EL1$', ret_prefix, re.M)[-1], 16)
@@ -84,50 +88,19 @@ def run(tree):
     vectors = []
     for index, kind in enumerate(('synchronous', 'irq', 'fiq', 'serror')):
         name = f'el0_{kind}_vector_64_long'
-        end, = locate(common['function'](dis, name).split('TPIDR_EL1', 1)[0], r'msr\s+APGAKeyHi_EL1, x1')
+        end, = locate(common['function'](dis, name).split('TPIDR_EL1', 1)[0], r'msr\s+APDAKeyHi_EL1, x1')
         vectors.append((syms['_ExceptionVectorsBase'] + 0x400 + index * 0x80, end + 12))
 
     def machine():
         cpu = common['new_cpu'](image)
         cpu.cpr_write(3, 0, 1, 0, 2, 3 << 20)  # CPACR_EL1.FPEN for task copies
-        cpu.mem_map(DATA, 0x10000)
+        cpu.mem_map(DATA, 0x14000)
         cpu.mem_write(syms['_kernel_task'], words((ROOT,)))
         return cpu
 
-    def execute(cpu, first, last):
-        # Unicorn implements its end address as WFI, which can trap at EL0.
-        hook = cpu.hook_add(UC_HOOK_CODE, lambda uc, *_: uc.emu_stop(), begin=last, end=last)
-        try:
-            cpu.emu_start(first, 0, count=4096)
-        finally:
-            cpu.hook_del(hook)
-        assert cpu.reg_read(arm.UC_ARM64_REG_PC) == last, (hex(first), hex(last))
-
-    def reset(cpu, draws, *, warm=False, has_rng=True, success=True, bad_read=None):
-        pending = iter(draws)
-        def read(cpu, pc, size, _):
-            if pc == feature:
-                cpu.reg_write(REG[1], int(has_rng) << 60)
-            elif pc == rng:
-                value = next(pending)
-                cpu.reg_write(REG[1], 0 if value is None else value)
-                cpu.reg_write(arm.UC_ARM64_REG_NZCV, 1 << 30 if value is None else 0)
-            else:
-                cpu.reg_write(REG[1], read_keys(cpu, PRIVATE)[bad_read] ^ 1)
-            cpu.reg_write(arm.UC_ARM64_REG_PC, pc + size)
-        inputs = [feature, rng]
-        if bad_read is not None:
-            inputs.append(reads[bad_read])
-        hooks = [cpu.hook_add(UC_HOOK_CODE, read, begin=p, end=p) for p in inputs]
-        cpu.reg_write(arm.UC_ARM64_REG_X21, int(warm))
-        execute(cpu, begin, boot_end if success else halt)
-        for hook in hooks:
-            cpu.hook_del(hook)
-        assert next(pending, 'end') == 'end'
-
     def invoke(cpu, name, *args):
-        for reg, arg in zip(REG, args):
-            cpu.reg_write(reg, arg)
+        for i, arg in enumerate(args):
+            cpu.reg_write(getattr(arm, f'UC_ARM64_REG_X{i}'), arg)
         cpu.reg_write(arm.UC_ARM64_REG_LR, stop)
         execute(cpu, syms[name], stop)
         return tuple(cpu.reg_read(r) for r in REG[:3])
@@ -152,31 +125,39 @@ def run(tree):
 
     # Cold starts receive independent entropy. Warm starts use the whole published
     # bank even when their RNG is unavailable. No failed attempt updates a register.
+    bank_bytes = offsets['NATIVE_PAC_BOOT_READY'] + 8
     for warm, has_rng, draws in ((True, False, []), (False, False, []),
                                  (False, True, [None] * 64), (False, True, [37, 49] + [None] * 64)):
         cpu = machine()
-        previous = read_keys(cpu, PRIVATE)
+        previous = read_keys(cpu, PRIVATE + ADDRESS)
         reset(cpu, draws, warm=warm, has_rng=has_rng, success=False)
-        assert read_keys(cpu, PRIVATE) == previous and bytes(cpu.mem_read(bank, 56)) == bytes(56)
+        assert read_keys(cpu, PRIVATE + ADDRESS) == previous and bytes(cpu.mem_read(bank, bank_bytes)) == bytes(bank_bytes)
     print('PASS: unpublished boot bank, missing RNG and two exhausted RNG cases halted before key installation')
 
     kernel_keys = tuple(secrets.randbits(64) for _ in range(6))
     cpu = machine()
-    public = read_keys(cpu, PUBLIC)
-    reset(cpu, [x for key in kernel_keys for x in (None, key)])
-    assert read_keys(cpu, PRIVATE) == kernel_keys and read_keys(cpu, PUBLIC) == public
-    published = bytes(cpu.mem_read(bank, 56))
-    assert published == words((*kernel_keys, 1))
-    for half in range(6):
+    address_keys = tuple(secrets.randbits(64) for _ in range(4))
+    secret = tuple(secrets.randbits(64) for _ in range(4))
+    boot_words = (*kernel_keys, *address_keys, *secret)
+    reset(cpu, [x for key in boot_words for x in (None, key)])
+    assert read_keys(cpu, PRIVATE) == kernel_keys and read_keys(cpu, ADDRESS) == address_keys
+    published = bytes(cpu.mem_read(bank, bank_bytes))
+    assert published == words((*boot_words, 1))
+    for half in range(10):
         peer = machine()
         peer.mem_write(bank, published)
         reset(peer, [], warm=True, success=False, bad_read=half)
         assert peer.reg_read(REG[1]) == peer.reg_read(REG[2]) == 0
-    print('PASS: six register readback mismatches halted before signed kernel execution with cleared scratch registers')
+    print('PASS: ten register readback mismatches halted before signed kernel execution with cleared scratch registers')
     second = machine()
-    different = tuple(secrets.randbits(64) for _ in range(6))
+    different = tuple(secrets.randbits(64) for _ in range(len(boot_words)))
     reset(second, different)
-    assert read_keys(second, PRIVATE) == different and different != kernel_keys
+    assert read_keys(second, PRIVATE + ADDRESS) == different[:10] and different != boot_words
+
+    cpu.mem_write(ENTROPY, words((0, 1, 0, 0x175)))
+    cpu.mem_write(syms['_fixture_rng'], words((ENTROPY,)))
+    assert invoke(cpu, '_generate_jop_key')[0] == 0x175
+    assert cpu.mem_read(syms['_fixture_rng'], 8) == words((ENTROPY + 32,))
 
     count = 32
     random_words = [secrets.randbits(64) for _ in range(count)]
@@ -193,6 +174,7 @@ def run(tree):
     task_memory = bytes(cpu.mem_read(DATA, 0x10000))
     kernel_signatures = invoke(cpu, '_fixture_sign', *OPERANDS)
     parent_signatures = None
+    signatures_by_region = {}
     for core in range(8):
         if core:
             cpu = machine()
@@ -201,7 +183,11 @@ def run(tree):
             cpu.mem_write(DATA, task_memory)
         assert read_keys(cpu, PRIVATE) == kernel_keys
         assert invoke(cpu, '_fixture_sign', *OPERANDS) == kernel_signatures
-        public = read_keys(cpu, PUBLIC)
+        invoke(cpu, '_fixture_bind_digest', syms['_ccsha256_ltc_di'])
+        default, _, _ = invoke(cpu, '_ml_default_jop_pid')
+        assert default == 1
+        region_ids = {TASK: default, CHILD: default, OTHER: 0x175, KCHILD: 0x390}
+        cpu.mem_write(THREAD + offsets['ACT_CPUDATAP'], words((DATA + 0xe000,)))
         cpu.cpr_write(3, 0, 13, 0, 4, THREAD)
         cpu.mem_write(THREAD + offsets['TH_THREAD_RO'], words((TRO,)))
         for task, (entry, entry_end) in zip((TASK, OTHER, CHILD, KCHILD), vectors):
@@ -210,7 +196,30 @@ def run(tree):
             exception_return(cpu, 4)
             assert read_keys(cpu, PRIVATE) == kernel_keys
             cpu.mem_write(TRO + offsets['THREAD_RO_TASK'], words((task,)))
+            region = region_ids[task]
+            cpu.mem_write(task + offsets['TASK_JOP_PID'], words((region,)))
+            invoke(cpu, '_ml_thread_set_jop_pid', THREAD, task)
+            assert cpu.mem_read(THREAD + offsets['TH_JOP_PID'], 8) == words((region,))
+            assert cpu.mem_read(THREAD + offsets['TH_NATIVE_REGION_KEYS'], 32) == region_keys(secret, region)
+            # The pager thread can belong to a different shared region.
+            target = region_ids[OTHER] if region == default else default
+            cpu.reg_write(arm.UC_ARM64_REG_PSTATE, cpu.reg_read(arm.UC_ARM64_REG_PSTATE) | 0x200 | (core << 6))
+            kernel_daif = cpu.reg_read(arm.UC_ARM64_REG_PSTATE) & 0x3c0
+            pager = tuple(invoke(cpu, '_pmap_sign_user_ptr', ptr, key, OPERANDS[3], target)[0]
+                          for ptr, key in zip(OPERANDS[:2], (0, 2)))
+            signatures_by_region.setdefault(target, set()).add(pager)
+            for signed_ptr, ptr, key in zip(pager, OPERANDS, (0, 2)):
+                # Directly alter a PAC bit on a synthetic test pointer.
+                bad = signed_ptr ^ (1 << 48)
+                rejected = invoke(cpu, '_pmap_auth_user_ptr', bad, key, OPERANDS[3], target)[0]
+                assert rejected == (ptr | (1 << (53 if key == 2 else 61)))
+                assert invoke(cpu, '_pmap_auth_user_ptr', signed_ptr, key, OPERANDS[3], target)[0] == ptr
+                assert read_keys(cpu, ADDRESS) == address_keys
+            assert cpu.reg_read(arm.UC_ARM64_REG_PSTATE) & 0x3c0 == kernel_daif
             exception_state = exception_return(cpu, 0)
+            assert words(read_keys(cpu, ADDRESS)) == region_keys(secret, region)
+            signed_a = invoke(cpu, '_fixture_sign_region', *OPERANDS)[:2]
+            assert invoke(cpu, '_fixture_auth_region', *signed_a, 0, OPERANDS[3])[:2] == OPERANDS[:2]
             assert read_keys(cpu, PRIVATE) == task_keys[task]
             signed = invoke(cpu, '_fixture_sign', *OPERANDS)
             plain = invoke(cpu, '_fixture_auth', *signed, OPERANDS[3])
@@ -230,10 +239,46 @@ def run(tree):
             execute(cpu, entry, entry_end)
             assert cpu.mem_read(stack - 16, 16) == words(OPERANDS[:2])
             cpu.reg_write(arm.UC_ARM64_REG_SP, stack)
-            assert read_keys(cpu, PRIVATE) == kernel_keys and read_keys(cpu, PUBLIC) == public
+            assert read_keys(cpu, PRIVATE) == kernel_keys and read_keys(cpu, ADDRESS) == address_keys
             assert invoke(cpu, '_fixture_sign', *OPERANDS) == kernel_signatures
+            home = tuple(invoke(cpu, '_pmap_sign_user_ptr', ptr, key, OPERANDS[3], region)[0]
+                         for ptr, key in zip(OPERANDS[:2], (0, 2)))
+            assert signed_a == home
+            signatures_by_region.setdefault(region, set()).add(signed_a)
+    assert len(signatures_by_region) == 3 and all(len(v) == 1 for v in signatures_by_region.values())
+    print('PASS: EL0 and the native pmap agree on IA/DA for shared and distinct regions on eight CPUs')
     print('PASS: two cold boots, seven secondary starts, 32 EL0 returns through four vector types, 32 nested EL1 returns')
     print('PASS: IB/DB pointer authentication and GA codes agree across CPUs and fork, with distinct kernel and new-task keys')
+
+    if page_check:
+        # The worker and consumer have separate task/thread structures on one CPU.
+        consumer, consumer_ro = DATA + 0x10000, DATA + 0x12000
+        cpu.mem_write(consumer + offsets['TH_THREAD_RO'], words((consumer_ro,)))
+        cpu.mem_write(consumer + offsets['ACT_CPUDATAP'], words((DATA + 0xe000,)))
+        cpu.mem_write(consumer_ro + offsets['THREAD_RO_TASK'], words((TASK,)))
+        cpu.mem_write(TRO + offsets['THREAD_RO_TASK'], words((OTHER,)))
+        invoke(cpu, '_ml_thread_set_jop_pid', consumer, TASK)
+        invoke(cpu, '_ml_thread_set_jop_pid', THREAD, OTHER)
+
+        def enter_consumer():
+            assert read_keys(cpu, ADDRESS) == address_keys
+            cpu.cpr_write(3, 0, 13, 0, 4, consumer)
+            return exception_return(cpu, 0)
+
+        def return_to_pager(outgoing_state):
+            # Supply the architectural EL1 exception-entry context as above.
+            cpu.context_restore(outgoing_state)
+            cpu.reg_write(arm.UC_ARM64_REG_PSTATE, 0x3c5)
+            cpu.reg_write(arm.UC_ARM64_REG_SP, stack)
+            execute(cpu, *vectors[0])
+            cpu.reg_write(arm.UC_ARM64_REG_SP, stack)
+            assert read_keys(cpu, ADDRESS) == address_keys
+            cpu.cpr_write(3, 0, 13, 0, 4, THREAD)
+
+        def call(name, *args):
+            return invoke(cpu, name, *args)[0]
+
+        page_check(tree, cpu, call, enter_consumer, return_to_pager, default)
 
 
 if __name__ == '__main__':

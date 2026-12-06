@@ -18,6 +18,8 @@ import tomllib
 from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_ERR_EXCEPTION, UC_MODE_ARM, UC_PROT_READ, UC_PROT_WRITE, UC_TLB_VIRTUAL
 from unicorn import arm64_const as arm
 
+from fixtures.ios18_pac_reset import ADDRESS, PRIVATE, NativePacReset, read_keys
+
 DEVICE = Path(__file__).resolve().parents[1]
 STACK, TABLE = 0x2000000, 0x2100000
 PAGE = 4096
@@ -35,7 +37,8 @@ def linked_code(tree, work, image_class):
     bundle = work / 'boot-test'
     objects = native.parents[2]
     subprocess.run([linker, '-arch', 'arm64e', '-platform_version', 'ios', '18.0', '18.0', '-kext',
-                    '-undefined', 'dynamic_lookup', '-o', bundle, native, native.with_name('arm_vm_init.o'),
+                    '-undefined', 'dynamic_lookup', '-o', bundle, native, native.with_name('start.o'),
+                    native.with_name('arm_vm_init.o'),
                     objects / 'pexpert/DEVELOPMENT/kcformat.o', objects / 'libkern/DEVELOPMENT/OSRuntime.cpo',
                     objects / 'libkern/DEVELOPMENT/kernel_mach_header.o', verifier], check=True)
     dis = subprocess.check_output(['llvm-objdump', '--macho', '-d', '--no-show-raw-insn', bundle], text=True)
@@ -64,9 +67,6 @@ def new_cpu(code):
     cpu.cpr_write(3, 6, 1, 1, 0, (3 << 16) | (1 << 10) | 1)
     cpu.cpr_write(3, 4, 1, 1, 0, (3 << 40) | (1 << 31))
     cpu.cpr_write(3, 0, 2, 0, 2, 25 | (25 << 16) | (2 << 30))
-    for crm in (1, 2):
-        for op2 in range(4):
-            cpu.cpr_write(3, 0, 2, crm, op2, secrets.randbits(64))
     cpu.cpr_write(3, 0, 1, 0, 0, (1 << 31) | (1 << 30) | (1 << 27) | (1 << 13))
     return cpu
 
@@ -112,6 +112,9 @@ def verify_pointers(cpu, verifier, base, sites, records):
 
 def verify_collection(code, dis, cache, slide):
     cpu = new_cpu(code)
+    boot_words = tuple(secrets.randbits(64) for _ in range(14))
+    NativePacReset(dis).run(cpu, boot_words)
+    assert read_keys(cpu, PRIVATE + ADDRESS) == boot_words[:10]
     base = cache.base + slide
     expected = cache.fixups()
     packed = b''.join(struct.pack('<IIHBB', site - cache.base, target - cache.base, diversity or 0,
@@ -156,7 +159,7 @@ def verify_collection(code, dis, cache, slide):
                     after[at:at + 8] = before[at:at + 8]
             assert after == before, s['name']
     print(f"PASS: collection at {base:#x}, {len(expected)} fixups: {kinds['plain']} plain, "
-          f"{kinds[0]} IA, {kinds[2]} DA; all other bytes match")
+          f"{kinds[0]} IA, {kinds[2]} DA; all other bytes match after native cold-reset key installation")
 
     # Allow header and symbol updates in the bootstrap mappings. The donor's
     # executable segment stays read-only. Resume the same arm_init invocation.
