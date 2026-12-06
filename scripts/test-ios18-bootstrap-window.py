@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 
-from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UC_TLB_CPU
+from unicorn import arm64_const as arm
 from unicorn.arm64_const import (UC_ARM64_REG_PC, UC_ARM64_REG_X0, UC_ARM64_REG_X22,
                                  UC_ARM64_REG_X23, UC_ARM64_REG_X24, UC_ARM64_REG_X25)
 
@@ -41,13 +42,25 @@ def bootstrap_code(tree, work):
     if not clear or not header:
         raise ValueError('missing bootstrap clear or Mach header reference in start.o')
     pool_size = int(re.search(r'^#define BOOTSTRAP_TABLE_BYTES (\d+)$', (gen / 'assym.s').read_text(), re.M)[1])
-    return code, (int(clear[1], 16), int(header[1], 16)), labels, pool_size, int(header[2], 16)
+    # Run XNU's address translation helper against the tables written by start.o.
+    routines = gen / 'machine_routines_asm.o'
+    raw = work / 'machine.bin'
+    subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__text={raw}', routines, work / 'machine.o'], check=True)
+    nm = subprocess.check_output(['llvm-nm', '-an', routines], text=True)
+    helper = int(re.search(r'^(\w+) T _mmu_kvtop$', nm, re.M)[1], 16)
+    # __text starts at zero in this relocatable object. Both success and fault
+    # paths end in RET and the helper contains no external calls.
+    following = int(re.search(r'^(\w+) T _mmu_uvtop$', nm, re.M)[1], 16)
+    assert 0 < following - helper < PAGE - 4
+    probe = raw.read_bytes()[helper:following]
+    return probe, code, (int(clear[1], 16), int(header[1], 16)), labels, pool_size, int(header[2], 16)
 
 
 def verify_tables(data, physical, virtual, size, header_offset):
-    # Reconstruct both roots and every expected 2 MiB leaf. All other entries must be zero.
+    # Reconstruct every descriptor. The two aliases share one partial L3 table.
     expected = bytearray(len(data))
     used = {POOL, POOL + PAGE}
+    first_l3 = None
     for root, base in ((0, physical), (PAGE, virtual)):
         for offset in range(header_offset & -BLOCK, size, BLOCK):
             va = base + offset
@@ -62,15 +75,64 @@ def verify_tables(data, physical, virtual, size, header_offset):
                 used.add(child)
                 struct.pack_into('<Q', expected, slot, entry)
             # The board uses outer-shareable normal memory, AF and EL0 execute-never.
-            leaf = (physical + offset) | (1 << 54) | 0x601
-            struct.pack_into('<Q', expected, child - POOL + 8 * ((va >> 21) & 511), leaf)
+            slot = child - POOL + 8 * ((va >> 21) & 511)
+            if offset < header_offset:
+                entry, = struct.unpack_from('<Q', data, slot)
+                l3 = entry & -PAGE
+                if not POOL + 2 * PAGE <= l3 < POOL + len(data) or entry != (l3 | 3):
+                    raise ValueError('partial kernel block does not have a page table')
+                if first_l3 is None:
+                    if l3 in used:
+                        raise ValueError('partial kernel table aliases an existing root or L2')
+                    first_l3 = l3
+                    used.add(l3)
+                assert l3 == first_l3
+                struct.pack_into('<Q', expected, slot, entry)
+                for page in range(header_offset, offset + BLOCK, PAGE):
+                    leaf = (physical + page) | (1 << 54) | 0x603
+                    struct.pack_into('<Q', expected, l3 - POOL + 8 * ((page - offset) // PAGE), leaf)
+            else:
+                leaf = (physical + offset) | (1 << 54) | 0x601
+                struct.pack_into('<Q', expected, slot, leaf)
     if expected != data:
         raise ValueError('bootstrap mappings or unused table entries differ from the handoff')
     return len(used)
 
 
-def run_case(code, clear, labels, pool_size, header_load, physical, virtual, size, header_offset, *,
-             invalid=False, member=None):
+def verify_translation(probe, tables, physical, virtual, size, header_offset, cache=None):
+    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    cpu.ctl_set_cpu_model(arm.UC_CPU_ARM64_MAX)
+    cpu.ctl_set_tlb_mode(UC_TLB_CPU)
+    cpu.mem_map(POOL, len(tables))
+    cpu.mem_write(POOL, tables)
+    page = physical + header_offset
+    cpu.mem_map(page, PAGE)
+    cpu.mem_write(page, probe)
+    cpu.cpr_write(3, 6, 1, 1, 0, (1 << 10) | 1)  # AArch64 non-secure EL1
+    cpu.cpr_write(3, 4, 1, 1, 0, 1 << 31)
+    cpu.cpr_write(3, 0, 2, 0, 0, POOL)
+    cpu.cpr_write(3, 0, 2, 0, 1, POOL + PAGE)
+    cpu.cpr_write(3, 0, 2, 0, 2, 25 | (25 << 16) | (2 << 30) | (2 << 32))
+    cpu.cpr_write(3, 0, 10, 2, 0, 0xff)
+    cpu.cpr_write(3, 0, 1, 0, 0, cpu.cpr_read(3, 0, 1, 0, 0) | 1)
+    stop = page + PAGE - 4
+    offsets = {0, header_offset - 1, header_offset, header_offset + 3, size - 1, size}
+    if cache:
+        start, length = cache
+        offsets.update(range(start, start + length, PAGE))
+        offsets.add(start + length - 1)
+    for base in (physical, virtual):
+        for off in offsets:
+            cpu.reg_write(UC_ARM64_REG_X0, base + off)
+            cpu.reg_write(arm.UC_ARM64_REG_LR, stop)
+            cpu.emu_start(page, stop, count=32)
+            assert cpu.reg_read(UC_ARM64_REG_PC) == stop
+            expected = physical + off if header_offset <= off < size else 0
+            assert cpu.reg_read(UC_ARM64_REG_X0) == expected, (hex(base), hex(off))
+
+
+def run_case(probe, code, clear, labels, pool_size, header_load, physical, virtual, size, header_offset, *,
+             invalid=False, member=None, cache=None, exhausted=False):
     cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
     cpu.mem_map(CODE, (len(code) + PAGE - 1) & -PAGE, UC_PROT_READ | UC_PROT_EXEC)
     cpu.mem_write(CODE, code)
@@ -94,16 +156,27 @@ def run_case(code, clear, labels, pool_size, header_load, physical, virtual, siz
     for reg, value in ((UC_ARM64_REG_X0, header_pa), (UC_ARM64_REG_X22, virtual),
                        (UC_ARM64_REG_X23, physical), (UC_ARM64_REG_X24, size)):
         cpu.reg_write(reg, value)
-    target = labels['Lbootstrap_window_invalid' if invalid else 'Lbootstrap_tables_ready']
+    target = labels['Lbootstrap_tables_ready']
+    if invalid:
+        target = labels['Lbootstrap_window_invalid']
+    if exhausted:
+        target = labels['Lbootstrap_tables_exhausted']
     cpu.emu_start(CODE + start, CODE + target, count=1000000)
     if cpu.reg_read(UC_ARM64_REG_PC) != CODE + target:
         raise ValueError('unexpected bootstrap mapping outcome')
+    if exhausted:
+        assert cpu.reg_read(arm.UC_ARM64_REG_X2) == POOL + pool_size
+        verify_tables(bytes(cpu.mem_read(POOL, pool_size)), physical, virtual, size, 0)
+        return
     if invalid:
         if any(cpu.mem_read(POOL, pool_size)):
             raise ValueError('invalid geometry installed bootstrap mappings')
         return
-    pages = verify_tables(cpu.mem_read(POOL, pool_size), physical, virtual, size, header_offset)
+    tables = bytes(cpu.mem_read(POOL, pool_size))
+    verify_translation(probe, tables, physical, virtual, size, header_offset, cache)
+    pages = verify_tables(tables, physical, virtual, size, header_offset)
     print(f'PASS: {size >> 20} MiB, header offset {header_offset:#x}, {pages}/{pool_size // PAGE} pages')
+    return tables
 
 
 if __name__ == '__main__':
@@ -123,16 +196,21 @@ if __name__ == '__main__':
         # 22H384 loads the first segment at 0xfffffff007004000. Check the
         # first and last partial header blocks and an L1 boundary crossing.
         run_case(*compiled, 0x980000000, 0xfffffff007000000, window, 0x4000)
+        run_case(*compiled, 0x9bfe00000, 0xfffffff03fe00000, window, PAGE)
         run_case(*compiled, 0x9bfe00000, 0xfffffff03fe00000, window, BLOCK + PAGE)
         run_case(*compiled, 0x980000000, 0xfffffff007000000, window, window - PAGE)
     for pa, va, size, offset in ((0x980004000, 0xfffffff007004000, 4 * GIB, 0),
                                  (0x980000000, 0xfffffff007004000, 4 * GIB, 0),
                                  (0x980000000, 0xfffffff007000000, 4 * GIB - PAGE, 0),
                                  (0x980000000, 0xfffffff007000000, 0, 0),
+                                 (0x980000000, 0xfffffff007000000, 4 * GIB, PAGE - 1),
                                  (0x980000000, 0xfffffff007000000, 4 * GIB, -PAGE),
                                  (0x980000000, 0xfffffff007000000, 4 * GIB, 4 * GIB)):
         run_case(*compiled, pa, va, size, offset, invalid=True)
-    print('PASS: six invalid handoffs stopped before installing any mappings')
+    print('PASS: seven invalid handoffs stopped before installing any mappings')
+    # All 34 pages are allocated by the two aligned roots and 32 L2 tables.
+    run_case(*compiled, 0x980000000, 0xfffffff000000000, 16 * GIB, PAGE, exhausted=True)
+    print('PASS: exhausted L3 allocation halted inside the reserved pool')
     if args.kernelcache:
         sys.path.insert(0, str(args.tree.resolve() / 'kits/XnuPrelink'))
         from kc_image import Image
@@ -146,11 +224,17 @@ if __name__ == '__main__':
             run_case(*compiled, physical, image.base & -BLOCK, 4 * GIB, image.base % BLOCK, member=member)
         print('PASS: donor member header selected the collection bootstrap block at both physical bases')
         if args.trust_cache:
-            length = args.trust_cache.stat().st_size
+            from fixtures.ios18_trust_pages import check_vm, link_vm
+            bundle = args.trust_cache.read_bytes()
+            length = len(bundle)
+            with tempfile.TemporaryDirectory() as work:
+                vm = link_vm(args.tree.resolve(), Path(work))
             assert 0 < length <= 16 << 20
             cache_start = ((image.base & -0x4000) - length) & -0x4000
             window_base = cache_start & -BLOCK
             for physical in (0x980000000, 0x9bfe00000):
-                run_case(*compiled, physical, window_base, 4 * GIB, image.base - window_base, member=member)
+                tables = run_case(*compiled, physical, window_base, 4 * GIB, image.base - window_base,
+                                  member=member, cache=(cache_start - window_base, length))
+                check_vm(vm, image, bundle, tables, POOL, physical, window_base, cache_start - window_base)
             print(f'PASS: {length}-byte static cache, virtual window {window_base:#x}, '
-                  f'collection offset {image.base - window_base:#x}')
+                  f'collection offset {image.base - window_base:#x}; both bootstrap aliases exclude every cache page')

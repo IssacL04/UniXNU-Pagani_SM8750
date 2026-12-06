@@ -14,13 +14,33 @@
  /* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -580,6 +580,19 @@
+@@ -464,6 +464,19 @@
+ 2:
+ .endmacro
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_16K_PG__
++// Locate the first L2 descriptor in one of the two bootstrap mappings.
++.macro bootstrap_l2_slot slot, root, va, tmp
++	and		\tmp, \va, #ARM_TT_L1_INDEX_MASK
++	lsr		\tmp, \tmp, #ARM_TT_L1_SHIFT
++	ldr		\slot, [\root, \tmp, lsl #TTE_SHIFT]
++	and		\slot, \slot, #ARM_TTE_TABLE_MASK
++	and		\tmp, \va, #ARM_TT_L2_INDEX_MASK
++	lsr		\tmp, \tmp, #ARM_TT_L2_SHIFT
++	add		\slot, \slot, \tmp, lsl #TTE_SHIFT
++.endmacro
++#endif
++
+ /*
+  * _start_first_cpu
+  * Cold boot init routine.  Called from __start
+@@ -578,6 +591,22 @@
  	add		x0, x0, x1							// base is kernel link address + slide
 
  Lkernelcache_base_found:
 +#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_16K_PG__
-+	// The loader owns whole L2 blocks. The first Mach-O segment may begin
-+	// partway into one. Count from that block's base through the window end.
++	// UEFI reserves whole L2 blocks. Remember the first page belonging
++	// to the collection so the partial block can exclude its prefix.
 +	orr		x18, x22, x23
 +	orr		x18, x18, x24
 +	tst		x18, #ARM_TT_L2_OFFMASK
@@ -29,14 +49,42 @@
 +	b.lo	Lbootstrap_window_invalid
 +	cmp		x18, x24
 +	b.hs	Lbootstrap_window_invalid
++	tst		x0, #ARM_PGMASK
++	b.ne	Lbootstrap_window_invalid
++	and		x16, x0, #ARM_TT_L2_OFFMASK
 +	bic		x0, x0, #ARM_TT_L2_OFFMASK
 +#endif
  	/*
  	 * Adjust physical and virtual base addresses to account for physical
  	 * memory preceeding xnu Mach-O header
-@@ -629,6 +642,10 @@
+@@ -627,6 +656,35 @@
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_16K_PG__
++	cbz		x16, Lbootstrap_tables_ready
++	// The original bootstrap mappings are still inactive. Split their first
++	// block using one L3 page shared by the identity and high aliases.
++	add		x2, x2, #ARM_PGBYTES
++	add		x6, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++	cmp		x2, x6
++	b.hs	Lbootstrap_tables_exhausted
++	bootstrap_l2_slot x4, x1, x23, x6
++	bootstrap_l2_slot x5, x3, x22, x6
++	ldr		x6, [x4]
++	orr		x6, x6, #ARM_PTE_TYPE_VALID
++	add		x6, x6, x16
++	lsr		x7, x16, #ARM_PGSHIFT
++	add		x7, x2, x7, lsl #TTE_SHIFT
++	add		x8, x2, #ARM_PGBYTES
++Lbootstrap_first_pages:
++	str		x6, [x7], #(1 << TTE_SHIFT)
++	add		x6, x6, #ARM_PGBYTES
++	cmp		x7, x8
++	b.lo	Lbootstrap_first_pages
++	orr		x6, x2, #ARM_TTE_BOOT_TABLE
++	str		x6, [x4]
++	str		x6, [x5]
++#endif
  	b Lbootstrap_tables_ready
 +#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_16K_PG__
 +Lbootstrap_window_invalid:
