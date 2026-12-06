@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify the PKX110 USB resources and the USB matching chain retained for Darwin 24."""
 from pathlib import Path
+import json
 import runpy
 import struct
 import subprocess
@@ -102,6 +103,50 @@ def board_adt(ctx):
     return devicetree.generate(devicetree.compile_hardware(ctx), ctx.board, unique_chip_id='123456789abcdef')
 
 
+def check_controller(device, ctx):
+    usb_dir = device / 'drivers/PaganiUsb'
+    with tempfile.TemporaryDirectory() as directory:
+        temp = Path(directory)
+        core_obj = temp / 'dwc3_core.o'
+        host_bin = temp / 'dwc3_host'
+        flags = ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                 '-Wall', '-Wextra', '-Werror', '-I', str(usb_dir)]
+        subprocess.run(['clang', '-std=c11', *flags, '-c', str(usb_dir / 'Dwc3Core.c'), '-o', str(core_obj)], check=True)
+        subprocess.run(['clang++', '-std=c++17', *flags, str(usb_dir / 'Test/dwc3_host.cpp'), str(core_obj),
+                        '-o', str(host_bin)], check=True)
+        subprocess.run([str(host_bin)], check=True)
+
+    personalities = (device / 'profiles/os/ios-18.7.11-22H384/patches/xnu/pagani-iokit-personalities.patch').read_text()
+    for token in ("'IOClass'         = PaganiUsbController;", "'IONameMatch'     = 'usb-device';",
+                  "'IOMatchCategory' = PaganiUsbController;"):
+        assert token in personalities, f'missing personality token {token}'
+
+    archive = ctx.tree / 'build/pagani-usb/libPaganiUsb.a'
+    if archive.is_file():
+        report = json.loads((ctx.tree / 'build/pagani-usb/build-report.json').read_text())
+        assert report['authenticated_virtual_slots'] == 235
+        assert report['base_instance_bytes'] == 0x230
+        assert report['original_stub_count'] >= 50
+        defined = subprocess.check_output(['llvm-nm', '--defined-only', str(archive)], text=True)
+        for sym in ('_pagani_usb_start', '_pagani_usb_registered', '__GLOBAL__sub_I_PaganiUsbController.cpp',
+                    '__ZN19PaganiUsbController10gMetaClassE', '__ZTV19PaganiUsbController',
+                    '_pagani_dwc3_init', '_pagani_dwc3_poll_events'):
+            assert sym in defined, f'missing {sym} in {archive}'
+        print(f'PASS: libPaganiUsb.a verified ({report["authenticated_virtual_slots"]} PAC slots, '
+              f'{report["original_stub_count"]} donor stubs, late OSMetaClass registration)')
+
+    kjson = ctx.tree.parent / 'kernel/kernel.json'
+    if kjson.is_file():
+        kr = json.loads(kjson.read_text())
+        usb_branches = [b for b in kr.get('native_original_branches', [])
+                        if b.get('owner') == 'com.apple.iokit.IOUSBDeviceFamily']
+        hid_branches = [b for b in kr.get('native_original_branches', [])
+                        if b.get('owner') == 'com.apple.iokit.IOHIDFamily']
+        if archive.is_file():
+            assert len(usb_branches) >= 50, f'expected >=50 IOUSBDeviceFamily original branches, got {len(usb_branches)}'
+            print(f'PASS: kernel.macho rebound {len(usb_branches)} IOUSBDeviceFamily + {len(hid_branches)} IOHIDFamily .original branches')
+
+
 def main():
     device = Path(__file__).resolve().parents[1]
     decode = runpy.run_path(str(device / 'scripts/test-adt.py'))['decode']
@@ -119,6 +164,7 @@ def main():
         nodes = decode(subprocess.check_output(['mtype', '-i', image, '::/kernel.macho.adt']))
     live = devicetree.read_fdt((device / 'sysinfo/live.dtb').read_bytes())
     check_prelink(target, check_hardware(nodes, live))
+    check_controller(device, target)
 
 
 if __name__ == '__main__':

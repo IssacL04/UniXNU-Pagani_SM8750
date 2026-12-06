@@ -164,7 +164,7 @@ fetch = ["AppleLogo", "KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1
 source = "device:dts/oneplus13t-ios18.dts"
 
 [os_overrides."ios-18.7.11-22H384".components]
-include = ["ArmSmmu4K", "NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiSmmu", "PaganiAdsp", "PaganiBattery", "PaganiHaptics", "PaganiTorch", "PaganiInput", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
+include = ["ArmSmmu4K", "NativeUfs", "PaganiVerifiedRoot", "PaganiArmCpu", "PaganiSmmu", "PaganiUsb", "PaganiAdsp", "PaganiBattery", "PaganiHaptics", "PaganiTorch", "PaganiInput", "PaganiArmDTPlatform", "PaganiDarwinBoot", "Sm8750Platform", "XnuPrelink"]
 
 [os_overrides."ios-18.7.11-22H384".kernel]
 defconfig = "oneplus13t_ios18_defconfig"
@@ -177,6 +177,7 @@ archives = [
   "component:PaganiArmCpu",
   "check-ios18-pmgr.py --kernelcache {kernelcache}",
   "component:PaganiSmmu",
+  "component:PaganiUsb",
   "component:PaganiAdsp",
   "component:PaganiBattery",
   "component:PaganiHaptics",
