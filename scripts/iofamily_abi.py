@@ -150,7 +150,7 @@ def match_donor(data, signatures, getter_index, family, base, *, instance_bytes=
     if len(class_references) != 1:
         raise ValueError(f'{base}: expected one named metaclass passed to the constructor')
     fixups = donor.fixups()
-    matches = 0
+    matched_starts = []
     for start, fixup in fixups.items():
         if not const['va'] <= start <= const['va'] + const['size'] - 8 * len(signatures):
             continue
@@ -160,6 +160,14 @@ def match_donor(data, signatures, getter_index, family, base, *, instance_bytes=
         getter = fixups[start + 8 * getter_index][0]
         refs = scan(donor.read(getter, 16), getter)[1]
         if any(target in class_references for _, target, kind in refs if kind == 'add'):
-            matches += 1
-    if matches != 1:
-        raise ValueError(f'{family}: expected one registered {base} with the compiled ABI, found {matches}')
+            matched_starts.append(start)
+    if len(matched_starts) != 1:
+        raise ValueError(f'{family}: expected one registered {base} with the compiled ABI, found {len(matched_starts)}')
+    vtable_slots = matched_starts[0]
+    metaclass = next(iter(class_references))
+    return dict(
+        vtable=vtable_slots - 16,
+        vtable_slots=vtable_slots,
+        metaclass=metaclass,
+        slots=[fixups[vtable_slots + i * 8][0] for i in range(len(signatures))],
+    )

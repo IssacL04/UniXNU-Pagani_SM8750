@@ -8,12 +8,13 @@ import re
 import shutil
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import tempfile
 
 from iofamily_abi import match_donor, object_slots, match_user_client_dispatch
 from fileset_emit import prelink_info
-from kc_image import Image
+from kc_image import Image, scan
 from kernel_target import KERNEL_CONFIG, OBJ_SUBDIR, TRIPLE, check_object
 
 TREE = Path(__file__).resolve().parents[1]
@@ -389,6 +390,275 @@ def check_wiring(dtb, device):
     return checks, touch_checks
 
 
+PAGANI_HID_START_SOURCE = '''// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMapper.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <kern/debug.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+kern_return_t OSKextLoadKextWithIdentifier(const char *);
+volatile uint32_t pagani_hid_registered = 0;
+
+void pagani_buttons_static_init(void) __asm__("__GLOBAL__sub_I_PaganiButtons.cpp");
+void pagani_touch_static_init(void) __asm__("__GLOBAL__sub_I_PaganiTouch.cpp");
+void pagani_geni_touch_static_init(void) __asm__("__GLOBAL__sub_I_PaganiGeniTouchController.cpp");
+void pagani_motion_static_init(void) __asm__("__GLOBAL__sub_I_PaganiMotionDevice.cpp");
+
+__attribute__((weak)) void pagani_buttons_static_init(void) {}
+__attribute__((weak)) void pagani_touch_static_init(void) {}
+__attribute__((weak)) void pagani_geni_touch_static_init(void) {}
+__attribute__((weak)) void pagani_motion_static_init(void) {}
+
+void pagani_hid_start(void);
+}
+
+extern "C" void pagani_hid_start(void) {
+    kern_return_t status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+    if (status != KERN_SUCCESS) {
+        panic("PaganiHID: com.apple.iokit.IOHIDFamily load failed: %d", status);
+    }
+    const OSSymbol *hidName = OSSymbol::withCStringNoCopy("IOHIDDevice");
+    const OSMetaClass *hidMeta = hidName ? OSMetaClass::getMetaClassWithName(hidName) : nullptr;
+    if (hidName) {
+        hidName->release();
+    }
+    if (!hidMeta || hidMeta->getClassSize() != PAGANI_DONOR_HID_BYTES) {
+        panic("PaganiHID: donor IOHIDDevice metaclass mismatch (%u)",
+              hidMeta ? hidMeta->getClassSize() : 0u);
+    }
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        panic("PaganiHID: OSMetaClass::preModLoad failed");
+    }
+    pagani_buttons_static_init();
+    pagani_touch_static_init();
+    pagani_geni_touch_static_init();
+    pagani_motion_static_init();
+    status = OSMetaClass::postModLoad(handle);
+    if (status != KERN_SUCCESS) {
+        panic("PaganiHID: OSMetaClass::postModLoad failed: %d", status);
+    }
+    pagani_hid_registered = 1;
+    if (IOService *platform = IOService::getPlatform()) {
+        platform->registerService();
+    }
+    if (OSDictionary *matching = IOService::serviceMatching("IOMapper")) {
+        if (OSIterator *iter = IOService::getMatchingServices(matching)) {
+            while (OSObject *obj = iter->getNextObject()) {
+                if (IOService *mapper = OSDynamicCast(IOService, obj)) {
+                    mapper->registerService();
+                }
+            }
+            iter->release();
+        }
+        matching->release();
+    }
+    IOLog("PaganiHID: registered native HID subclasses against donor IOHIDFamily\\n");
+}
+'''
+
+
+def section_bytes(path, segment_name, section_name):
+    raw = path.read_bytes()
+    cursor = 32
+    for _ in range(struct.unpack_from('<I', raw, 16)[0]):
+        cmd, size = struct.unpack_from('<II', raw, cursor)
+        if cmd == 0x19:
+            for index in range(struct.unpack_from('<I', raw, cursor + 64)[0]):
+                sec = cursor + 72 + index * 80
+                sec_name = raw[sec:sec + 16].split(b'\0', 1)[0].decode()
+                seg_name = raw[sec + 16:sec + 32].split(b'\0', 1)[0].decode()
+                if (seg_name, sec_name) == (segment_name, section_name):
+                    _, sec_size, fileoff = struct.unpack_from('<QQI', raw, sec + 32)
+                    return raw[fileoff:fileoff + sec_size]
+        cursor += size
+    return None
+
+
+def make_late_object(obj, source_filename):
+    llvm_objcopy = shutil.which('llvm-objcopy')
+    tool = [llvm_objcopy] if llvm_objcopy else ['xcrun', 'llvm-objcopy']
+    late = obj.with_suffix('.late.o')
+    init_symbol = f'__GLOBAL__sub_I_{source_filename}'
+    subprocess.run([*tool, '--remove-section=__DATA,__mod_init_func',
+                    f'--globalize-symbol={init_symbol}', str(obj), str(late)], check=True)
+    if section_bytes(late, '__DATA', '__mod_init_func') is not None:
+        raise ValueError(f'{late.name} still contains __DATA,__mod_init_func')
+    if section_bytes(obj, '__TEXT', '__text') != section_bytes(late, '__TEXT', '__text'):
+        raise ValueError(f'{late.name} modified compiled __text instructions')
+    check_object(late.read_bytes(), late.name)
+    nm_tool = ['llvm-nm', '-jgU'] if shutil.which('llvm-nm') else ['xcrun', 'nm', '-jgU']
+    exported = set(subprocess.check_output([*nm_tool, str(late)], text=True).splitlines())
+    if init_symbol not in exported:
+        raise ValueError(f'{late.name} did not globalize {init_symbol}')
+    return late
+
+
+def locate_donor_hid_ctor_dtor(donor, donor_hid):
+    image = Image(donor)
+    hid_member = Image(donor, image.entries['com.apple.iokit.IOHIDFamily'][1])
+    kern_member = Image(donor, image.entries['com.apple.kernel'][1])
+    hid_exec = [(s['va'], s['va'] + s['size']) for s in hid_member.segments if s['name'] == '__TEXT_EXEC' and s['size']]
+    kern_exec = [(s['va'], s['va'] + s['size']) for s in kern_member.segments if s['name'] == '__TEXT_EXEC' and s['size']]
+
+    def in_ranges(va, spans):
+        return any(b <= va < e for b, e in spans)
+
+    d1 = donor_hid['slots'][0]
+    d2 = d1 - 8
+    d2_bti, d2_branch = struct.unpack('<2I', image.read(d2, 8))
+    if d2_bti != 0xd503245f or (d2_branch & 0xfc000000) != 0x14000000:
+        raise ValueError(f'Unexpected donor IOHIDDevice::~IOHIDDevice() stub at {d2:#x}')
+    imm = d2_branch & 0x3ffffff
+    if imm & (1 << 25):
+        imm -= 1 << 26
+    d2_target = d2 + 4 + imm * 4
+    if not in_ranges(d2_target, kern_exec):
+        raise ValueError(f'Donor IOHIDDevice::~IOHIDDevice() target {d2_target:#x} is outside com.apple.kernel')
+
+    starts = hid_member.function_starts()
+    text_end = max(e for _, e in hid_exec)
+    vtable = donor_hid['vtable']
+    ctors = []
+    for start, end in zip(starts, starts[1:] + [text_end]):
+        code = image.read(start, end - start)
+        if not (32 <= len(code) <= 80):
+            continue
+        calls, refs, _ = scan(code, start)
+        if len(calls) != 1 or not calls[0][2] or not in_ranges(calls[0][1], kern_exec):
+            continue
+        if len(refs) != 1 or refs[0][2] != 'add' or refs[0][1] != vtable:
+            continue
+        words = struct.unpack(f'<{len(code) // 4}I', code)
+        if 0xf2f9b431 in words and 0xdac10a30 in words:
+            ctors.append(start)
+    if len(ctors) != 1:
+        raise ValueError(f'Expected one donor IOHIDDevice::IOHIDDevice(const OSMetaClass*) constructor, found {len(ctors)}')
+    return ctors[0], d2, hid_exec, kern_exec
+
+
+def build_donor_hid_bindings(work, donor, donor_hid, hid_slots, consumers):
+    ctor, dtor, hid_exec, kern_exec = locate_donor_hid_ctor_dtor(donor, donor_hid)
+    method_targets = {
+        '__ZN11IOHIDDeviceC2EPK11OSMetaClass': ctor,
+        '__ZN11IOHIDDeviceD2Ev': dtor,
+    }
+    for index, (symbol, _) in enumerate(hid_slots):
+        if '11IOHIDDevice' in symbol:
+            target = donor_hid['slots'][index]
+            if symbol in method_targets and method_targets[symbol] != target:
+                raise ValueError(f'Conflicting donor target for {symbol}')
+            method_targets[symbol] = target
+
+    nm_tool = ['llvm-nm', '-ju'] if shutil.which('llvm-nm') else ['xcrun', 'nm', '-ju']
+    undefined = set()
+    for consumer in consumers:
+        for line in subprocess.check_output([*nm_tool, str(consumer)], text=True).splitlines():
+            sym = line.strip()
+            if '11IOHIDDevice' in sym and not sym.startswith('l'):
+                undefined.add(sym)
+
+    data_symbols = {
+        '__ZN11IOHIDDevice10gMetaClassE': donor_hid['metaclass'],
+        '__ZTV11IOHIDDevice': donor_hid['vtable'],
+    }
+    native_aliases = {}
+    original_stubs = {}
+    for sym in sorted(undefined):
+        if sym in data_symbols:
+            continue
+        if sym not in method_targets:
+            raise ValueError(f'Unbound IOHIDDevice import from native HID drivers: {sym}')
+        target = method_targets[sym]
+        if any(b <= target < e for b, e in hid_exec):
+            original_stubs[sym] = target
+        elif sym == '__ZN11IOHIDDevice12didTerminateEP9IOServicejPb' and any(b <= target < e for b, e in kern_exec):
+            native_aliases[sym] = '__ZN9IOService12didTerminateEPS_jPb'
+        else:
+            raise ValueError(f'Unexpected donor IOHIDDevice target for {sym}: {target:#x}')
+
+    text_lines = ['.text', '.p2align 2']
+    addr_lines = []
+    for sym, alias in sorted(native_aliases.items()):
+        text_lines.extend([f'.globl {sym}', f'{sym}:', '\tbti c', f'\tb {alias}'])
+    for sym, target in sorted(original_stubs.items()):
+        addr_lines.extend([f'.globl {sym}.original', f'.set {sym}.original, {target:#x}'])
+        text_lines.extend([f'.globl {sym}', f'{sym}:', '\tbti c', f'\tb {sym}.original'])
+    for sym, target in sorted(data_symbols.items()):
+        addr_lines.extend([f'.globl {sym}', f'.set {sym}, {target:#x}'])
+
+    bindings_asm = work / 'hid-donor-bindings.S'
+    addresses_asm = work / 'hid-donor-addresses.S'
+    bindings_asm.write_text('\n'.join(text_lines) + '\n')
+    addresses_asm.write_text('\n'.join(addr_lines) + '\n')
+
+    objdir = TREE / 'build/xnu/ios-obj' / OBJ_SUBDIR
+    record = json.loads((objdir / f'iokit/{KERNEL_CONFIG}/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+    compile_command = runpy.run_path(str(TREE / 'scripts/build-arm-platform.py'))['compile_command']
+    clang = record['arguments'][0]
+    bindings_obj = work / 'hid-donor-bindings.o'
+    addresses_obj = work / 'hid-donor-addresses.o'
+    for asm, obj in ((bindings_asm, bindings_obj), (addresses_asm, addresses_obj)):
+        subprocess.run([clang, '-target', TRIPLE, '-mkernel', '-miphoneos-version-min=18.0', '-c', str(asm), '-o', str(obj)],
+                       cwd=record['directory'], check=True)
+        check_object(obj.read_bytes(), obj.name)
+
+    start_src = work / 'PaganiHidStart.cpp'
+    start_obj = work / 'PaganiHidStart.o'
+    start_src.write_text(PAGANI_HID_START_SOURCE)
+    start_cmd = compile_command(record, start_src, start_obj)
+    subprocess.run([*start_cmd, f'-DPAGANI_DONOR_HID_BYTES={HID_BASE_BYTES}'],
+                   cwd=record['directory'], check=True)
+    check_object(start_obj.read_bytes(), start_obj.name)
+
+    bindings_archive = work / 'libPaganiHidBindings.a'
+    subprocess.run(['xcrun', 'ar', 'rcs', str(bindings_archive),
+                    str(bindings_obj), str(addresses_obj), str(start_obj)],
+                   check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
+
+    # Verify all IOHIDDevice references resolve cleanly with zero N_SECT HID base metaclasses.
+    check_link = work / 'donor-hid-link.o'
+    subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', '-platform_version', 'ios', '18.0', '18.0',
+                    '-o', str(check_link), *map(str, consumers), str(bindings_obj), str(addresses_obj), str(start_obj)],
+                   check=True)
+    check_object(check_link.read_bytes(), check_link.name)
+    remaining = {line.strip() for line in subprocess.check_output([*nm_tool, str(check_link)], text=True).splitlines()
+                 if '11IOHIDDevice' in line and not line.strip().startswith('l')}
+    if remaining:
+        raise ValueError(f'Unresolved IOHIDDevice references after donor binding: {sorted(remaining)}')
+    nm_m = ['llvm-nm', '-m'] if shutil.which('llvm-nm') else ['xcrun', 'nm', '-m']
+    listing = subprocess.check_output([*nm_m, str(bindings_archive)], text=True)
+    for forbidden in ('__ZN11IOHIDDevice10gMetaClassE', '__ZN14IOHIDInterface10gMetaClassE'):
+        if re.search(r'\(__\w+,[^)]+\)[^\n]*\b' + re.escape(forbidden) + r'\b', listing):
+            raise ValueError(f'{bindings_archive.name} defines {forbidden} in a native section')
+
+    return bindings_archive, dict(
+        archive_sha256=hashlib.sha256(bindings_archive.read_bytes()).hexdigest(),
+        donor_metaclass=hex(donor_hid['metaclass']),
+        donor_vtable=hex(donor_hid['vtable']),
+        donor_vtable_slots=hex(donor_hid['vtable_slots']),
+        donor_ctor=hex(ctor),
+        donor_dtor=hex(dtor),
+        original_stub_count=len(original_stubs),
+        native_aliases=native_aliases,
+        data_symbols={k: hex(v) for k, v in data_symbols.items()},
+        late_initializers=[
+            '__GLOBAL__sub_I_PaganiButtons.cpp',
+            '__GLOBAL__sub_I_PaganiTouch.cpp',
+            '__GLOBAL__sub_I_PaganiGeniTouchController.cpp',
+            '__GLOBAL__sub_I_PaganiMotionDevice.cpp',
+        ],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernelcache', type=Path, required=True)
@@ -426,8 +696,17 @@ def main():
                 or [sig for _, sig in slots] != [sig for _, sig in motion]):
             raise ValueError('expected 207 authenticated IOHIDDevice slots')
         getter, = [i for i, (name, _) in enumerate(slots) if name == '__ZNK13PaganiButtons12getMetaClassEv']
-        match_donor(donor, [sig for _, sig in slots], getter, 'com.apple.iokit.IOHIDFamily', 'IOHIDDevice',
-                    instance_bytes=HID_BASE_BYTES)
+        donor_hid = match_donor(donor, [sig for _, sig in slots], getter, 'com.apple.iokit.IOHIDFamily', 'IOHIDDevice',
+                                instance_bytes=HID_BASE_BYTES)
+        hid_device_slots = object_slots(work / 'IOHIDDevice.o', '__ZTV11IOHIDDevice')
+        if [sig for _, sig in hid_device_slots] != [sig for _, sig in slots]:
+            raise ValueError('IOHIDDevice vtable authentication signatures differ from subclasses')
+        buttons_late = make_late_object(obj, 'PaganiButtons.cpp')
+        touch_late = make_late_object(work / 'PaganiTouch.o', 'PaganiTouch.cpp')
+        geni_touch_late = make_late_object(work / 'PaganiGeniTouchController.o', 'PaganiGeniTouchController.cpp')
+        motion_late = make_late_object(work / 'PaganiMotionDevice.o', 'PaganiMotionDevice.cpp')
+        bindings_archive, donor_bindings = build_donor_hid_bindings(
+            work, donor, donor_hid, hid_device_slots, [buttons_late, touch_late, motion_late])
         _, metadata = prelink_info(Image(donor))
         driver, = (d for d in metadata['_PrelinkInfoDictionary'] if d['CFBundleIdentifier'] == 'com.apple.iokit.IOHIDEventDriver')
         keyboard = driver['IOKitPersonalities']['HID Keyboard Driver']
@@ -450,7 +729,7 @@ def main():
         check_reports(work, hid, device, inputs, sensors, TREE / 'drivers/PaganiAdsp')
         check_touch_transport(work, inputs, device)
         motion_archive = work / 'libPaganiMotion.a'
-        motion_objects = [work / (name + '.o') for name in ('PaganiMotionDevice', 'PaganiMotionSession', *MOTION_CORE)]
+        motion_objects = [motion_late, *(work / (name + '.o') for name in ('PaganiMotionSession', *MOTION_CORE))]
         subprocess.run(['xcrun', 'ar', 'rcs', motion_archive, *motion_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         hub_archive = work / 'libPaganiMotionHub.a'
         hub_obj = work / 'PaganiMotionHub.o'
@@ -465,14 +744,15 @@ def main():
                 '_pagani_adsp_channel_config', '_pagani_adsp_channel_generation', '_pagani_adsp_send_in_generation'}:
             raise ValueError('sensor file service lacks its session-bound GLINK transport')
         touch_archive = work / 'libPaganiTouch.a'
-        touch_objects = [work / f'{name}.o' for name in ('PaganiTouch', 'PaganiGeniTouchController', 'S3910Geni', 'S3910', 'GeniSpi')]
+        touch_objects = [touch_late, geni_touch_late, *(work / f'{name}.o' for name in ('S3910Geni', 'S3910', 'GeniSpi'))]
         subprocess.run(['xcrun', 'ar', 'rcs', touch_archive, *touch_objects], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         archive = work / 'libPaganiButtons.a'
-        subprocess.run(['xcrun', 'ar', 'rcs', archive, obj], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
+        subprocess.run(['xcrun', 'ar', 'rcs', archive, buttons_late], check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
         output = TREE / 'build/pagani-input'
         output.mkdir(exist_ok=True)
         result = dict(hid_revision=HID_REV, graphics_revision=GRAPHICS_REV, kernelcache_sha256=DONOR_SHA256,
                       kernel_target=TRIPLE, authenticated_virtual_slots=len(slots), report_support=report_support,
+                      donor_bindings=donor_bindings,
                       buttons_class='PaganiButtons', base_instance_bytes=HID_BASE_BYTES, event_driver=keyboard['IOClass'],
                       buttons_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
                       touch_class='PaganiTouch', touch_provider='PaganiGeniTouchController', mapper_nub='qup1-dma',
@@ -499,6 +779,7 @@ def main():
         touch_archive.replace(output / touch_archive.name)
         motion_archive.replace(output / motion_archive.name)
         hub_archive.replace(output / hub_archive.name)
+        bindings_archive.replace(output / bindings_archive.name)
         report_archive.replace(output / report_archive.name)
         temp_report.replace(report)
     layouts = len(ELEMENT_SIZES) + len(report_support['device']['classes']) + 1  # includes the DriverKit completion action

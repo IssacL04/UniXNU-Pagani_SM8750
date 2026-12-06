@@ -66,8 +66,8 @@ def catalogue_entries(table):
     return entries
 
 
-def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, motion, adsp, family_plist):
-    obj = objdir.parents[1] / 'iokit/DEVELOPMENT/KernelConfigTables.cpo'
+def check_personalities(temp, objdir, nodes, ufs, battery, buttons, touch, motion, adsp, family_plist, kconfig='DEVELOPMENT'):
+    obj = objdir.parents[1] / f'iokit/{kconfig}/KernelConfigTables.cpo'
     section = temp / 'personalities'
     subprocess.run(['llvm-objcopy', '--dump-section', f'__TEXT,__cstring={section}', obj, temp / 'table.o'],
                    check=True)
@@ -150,11 +150,11 @@ def disassemble(obj, symbol):
     return subprocess.check_output(['llvm-objdump', '-dr', '--disassemble-symbols=' + symbol, obj], text=True)
 
 
-def check_calendar(tree, nodes, args, capture):
+def check_calendar(tree, nodes, args, capture, kconfig='DEVELOPMENT'):
     assert [arg for arg in args if arg.split('=')[0] == 'pagani-rtc'] == ['pagani-rtc=1']
     assert nodes['/device-tree/chosen']['pagani-build-time'] == struct.pack('<I', 1784692211)
     # XNU waits for IORTC before it initializes the calendar through the platform expert.
-    kernel = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOStartIOKit.cpo'
+    kernel = tree / f'build/xnu/ios-obj/{kconfig}_ARM64_BCM2837/iokit/{kconfig}/IOStartIOKit.cpo'
     platform = tree / 'build/armdt-platform/ArmDTPlatform.o'
     assert b'IORTC\0' in kernel.read_bytes() and b'IORTC\0' in platform.read_bytes()
 
@@ -181,7 +181,7 @@ def check_calendar(tree, nodes, args, capture):
 
 
 def check_timer(temp, objdir, env, nodes):
-    pexpert = objdir.parents[1] / 'pexpert/DEVELOPMENT'
+    pexpert = objdir.parents[1] / 'pexpert' / objdir.name
     asm = subprocess.check_output(['llvm-objdump', '-d', '--disassemble-symbols=_pe_identify_machine',
                                    pexpert / 'pe_identify_machine.o'], text=True)
     assert re.search(r'\bmrs\s+x\d+, CNTFRQ_EL0\b', asm)
@@ -249,7 +249,9 @@ def check_registration(temp, tree, machine):
 def main():
     device = Path(__file__).resolve().parents[1]
     ctx = Context(cli.parser().parse_args(['status', '-D', str(device), '--os', '18', *sys.argv[1:]]))
-    objdir = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT'
+    flags = {**os.environ, **kernel.xnu_env(ctx)}
+    kconfig = flags.get('XNU_KERNEL_CONFIG', 'DEVELOPMENT')
+    objdir = ctx.tree / f'build/xnu/ios-obj/{kconfig}_ARM64_BCM2837/osfmk/{kconfig}'
     env = {**os.environ, **kernel.version_env(feeds.resolve(ctx), ctx)}
     if sys.platform.startswith('linux'):
         env.update(kernel.linux_env(ctx))
@@ -277,13 +279,12 @@ def main():
         assert psci['compatible'] == b'arm,psci-1.0\0' and psci['method'] == b'smc\0'
         args = payload.check_args(ctx.board['payload']['kernel_args']).split()
         assert [arg for arg in args if arg.split('=')[0] == 'pagani-halt'] == ['pagani-halt=1']
-        flags = {**os.environ, **kernel.xnu_env(ctx)}
         ufs = flags.get('XNU_NATIVE_UFS') == '1'
         family_plist = ctx.tree / 'refer/IOStorageFamily/Info.plist' if ufs and flags.get('XNU_NATIVE_UFS_FAMILY_ARCHIVE') else None
         check_personalities(temp, objdir, nodes, ufs, flags.get('XNU_PAGANI_BATTERY') == '1',
                             flags.get('XNU_PAGANI_BUTTONS') == '1', flags.get('XNU_PAGANI_TOUCH') == '1',
-                            flags.get('XNU_PAGANI_MOTION') == '1', flags.get('XNU_PAGANI_ADSP') == '1', family_plist)
-        check_calendar(ctx.tree, nodes, args, device / 'sysinfo/live.dtb')
+                            flags.get('XNU_PAGANI_MOTION') == '1', flags.get('XNU_PAGANI_ADSP') == '1', family_plist, kconfig)
+        check_calendar(ctx.tree, nodes, args, device / 'sysinfo/live.dtb', kconfig)
         check_timer(temp, objdir, env, nodes)
         check_registration(temp, ctx.tree, compiled)
         ids = [struct.unpack('<I', nodes[f'/device-tree/cpus/cpu{i}']['reg'])[0] for i in range(8)]

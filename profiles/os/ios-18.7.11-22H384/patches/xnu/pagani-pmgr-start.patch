@@ -1,22 +1,38 @@
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -688,6 +688,9 @@ bsd_init(void)
+@@ -688,6 +688,13 @@ bsd_init(void)
  	bsd_init_kprintf("calling bsd_bufferinit\n");
  	bsd_bufferinit();
  
 +	extern void pagani_pmgr_start(void);
++	extern void pagani_hid_start(void);
++	extern void pagani_usb_start(void);
 +	pagani_pmgr_start();
++	pagani_hid_start();
++	pagani_usb_start();
 +
  	/*
  	 * Initialize the calendar.
  	 */
-@@ -1088,6 +1091,12 @@ native_ufs_root_authorized(dev_t device __unused)
+@@ -1088,6 +1095,24 @@ native_ufs_root_authorized(dev_t device __unused)
  	return 0;
  }
  
 +void pagani_pmgr_start(void);
 +__attribute__((weak)) void
 +pagani_pmgr_start(void)
++{
++}
++
++void pagani_hid_start(void);
++__attribute__((weak)) void
++pagani_hid_start(void)
++{
++}
++
++void pagani_usb_start(void);
++__attribute__((weak)) void
++pagani_usb_start(void)
 +{
 +}
 +
