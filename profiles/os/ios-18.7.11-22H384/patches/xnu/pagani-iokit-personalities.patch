@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,108 @@
+@@ -34,6 +34,137 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -18,6 +18,35 @@
 +    "     'IOProviderClass' = IOPlatformDevice;"
 +    "     'IONameMatch'     = cpu;"
 +    "     'IOProbeScore'    = 2000:32;"
++    "   },"
++#endif
++#if defined(XNU_PAGANI_SMMU) && XNU_PAGANI_SMMU
++    "   {"
++    "     'IOClass'         = PaganiAppsSmmu;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'apps-smmu';"
++    "     'IOProbeScore'    = 2000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = PaganiSmmuMapper;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qup1-dma';"
++    "     'IOMatchCategory' = PaganiSmmuMapper;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = PaganiSmmuMapper;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'adsp-sensor-dma';"
++    "     'IOMatchCategory' = PaganiSmmuMapper;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = PaganiSmmuMapper;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'usb-device';"
++    "     'IOMatchCategory' = PaganiSmmuMapper;"
++    "     'IOProbeScore'    = 1000:32;"
 +    "   },"
 +#endif
 +#if defined(XNU_PAGANI_BATTERY) && XNU_PAGANI_BATTERY
