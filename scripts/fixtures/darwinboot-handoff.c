@@ -53,7 +53,7 @@ static EFI_BOOT_SERVICES *gBS = &services;
 
 EFI_STATUS handoff(void *Tree, UINTN TreeSize, UINTN TreeAddress, UINT64 Address,
                    UINT64 observed[4], int scenario, UINT8 sequence) {
-    UINTN Offset = 0, RamdiskOffset = MAX_UINTN, TrustCacheOffset = MAX_UINTN, SeedOffset = MAX_UINTN;
+    UINTN Offset = 0, RamdiskOffset = MAX_UINTN, TrustCacheOffset = MAX_UINTN, PolicyOffset = MAX_UINTN, SeedOffset = MAX_UINTN;
     UINTN DramOffsets[2] = {MAX_UINTN, MAX_UINTN}, SeedSize = 0;
     UINT8 *GeneratedSeed = NULL;
     UINT64 WindowSize = 0;
