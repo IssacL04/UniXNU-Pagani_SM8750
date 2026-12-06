@@ -121,12 +121,19 @@ def main():
     ctx = Context(cli.parser().parse_args(['status', '-D', str(device), '--os', '18', *sys.argv[1:]]))
     tree = ctx.tree
     member = ctx.board['payload']['static_trust_cache_member']
+    system_member = ctx.board['payload'].get('system_trust_cache_member')
     cached = ctx.out_root / 'ipsw' / '22H384'
     static = (cached / member).read_bytes()
-    system = (cached / '094-32062-044.dmg.aea.trustcache').read_bytes()
+    system = (cached / (system_member or '094-32062-044.dmg.aea.trustcache')).read_bytes()
     bundle = payload.trust_cache_input(ctx)
     check = TestCase()
-    check.assertEqual(bundle, struct.pack('<II', 1, 8) + ipsw.im4p_payload(static, expected_type=b'trst'))
+    static_mod = ipsw.im4p_payload(static, expected_type=b'trst')
+    if system_member:
+        system_mod = ipsw.im4p_payload(system, expected_type=b'trcs')
+        expected_bundle = struct.pack('<3I', 2, 12, 12 + len(static_mod)) + static_mod + system_mod
+    else:
+        expected_bundle = struct.pack('<II', 1, 8) + static_mod
+    check.assertEqual(bundle, expected_bundle)
     decode = runpy.run_path(str(device / 'scripts/test-adt.py'))['decode']
     adt = devicetree.generate(devicetree.compile_hardware(ctx), ctx.board,
                               unique_chip_id='123456789abcdef', trust=bundle is not None)
@@ -152,6 +159,8 @@ def main():
         inputs.mkdir(parents=True)
         original = inputs / member
         original.write_bytes(static)
+        if system_member:
+            (inputs / system_member).write_bytes(system)
         result = ipsw.static_trust_bundle(ctx)
         result.write_bytes(bundle[:-1])
         check.assertEqual(payload.trust_cache_input(ctx), bundle)
@@ -159,12 +168,18 @@ def main():
         with check.assertRaises(Error):
             payload.trust_cache_input(ctx)
         check.assertEqual(result.read_bytes(), bundle)
+        if system_member:
+            original.write_bytes(static)
+            (inputs / system_member).write_bytes(static)
+            with check.assertRaises(Error):
+                payload.trust_cache_input(ctx)
+            (inputs / system_member).write_bytes(system)
         for option in ('trust_cache', 'owner_trust_cache'):
             setattr(ctx.args, option, str(original))
             with check.assertRaises(Error):
                 payload.trust_cache_input(ctx)
             setattr(ctx.args, option, None)
-    print(f'PASS: 22H384 static trust cache, {len(bundle)} bytes, FAT readback, ADT and DarwinBoot')
+    print(f'PASS: 22H384 trust cache bundle ({2 if system_member else 1} modules, {len(bundle)} bytes), FAT readback, ADT and DarwinBoot')
 
 
 if __name__ == '__main__':

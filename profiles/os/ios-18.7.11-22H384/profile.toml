@@ -31,3 +31,42 @@ os_volume_uuid = "D38FFE6A-C933-4C2C-BDE0-CCCDC3889156"
 os_image_sha256 = "d2d33766d9b750d544041e5f6529d95c40bf92cb52c8d20621d75e6064d2db1b"
 systemos_volume_uuid = "9F1E9F09-B2A0-4844-98CB-E1025B99C4CE"
 systemos_image_sha256 = "7c4d91816b44f404a1ce9c3d90a80052e00584037af92c47070b01c3db2552c8"
+
+[adt.root.string]
+model = "iPhone11,8"
+target-type = "N841"
+compatible = "N841AP"
+
+[adt.chosen.string]
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+
+[adt.chosen.u32]
+certificate-production-status = 0
+effective-production-status-ap = 0
+certificate-security-mode = 1
+effective-security-mode-sep = 1
+amfi-only-platform-code = 1
+
+[adt.product.string]
+product-name = "iPhone XR"
+product-description = "iPhone XR"
+artwork-device-idiom = "phone"
+artwork-display-gamut = "P3"
+compatible-device-fallback = "iPhone10,3"
+chrome-identifier = "com.apple.dt.devicekit.chrome.phone6"
+
+[adt.product.u32]
+artwork-device-subtype = 1792
+artwork-scale-factor = 2
+large-format-phone = 1
+udid-version = 2
+
+[adt.product.bytes]
+product-id = "5f77620e1b58b059cd4c6be0a3568d4e5f7d2492"
+
+[adt.product.audio.u32]
+wireless-splitter = 1
+
+[adt.defaults.u32]
+"kern.maxvnodes" = 66560

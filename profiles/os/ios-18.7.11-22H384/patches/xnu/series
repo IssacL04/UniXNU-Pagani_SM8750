@@ -19,6 +19,7 @@ pagani-ufs-storage-class.patch
 pagani-prelink-runtime.patch
 pagani-release-exports.patch
 pagani-root-union-fs.patch
+pagani-pmgr-start.patch
 soc:patches/xnu/sm8750-smp-darwin24.patch
 source-pthread-bootstrap.patch
 device:patches/xnu/phone-app-exec-count.patch

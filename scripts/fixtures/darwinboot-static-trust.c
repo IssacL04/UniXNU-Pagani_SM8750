@@ -17,8 +17,8 @@ EFI_STATUS plan(UINT64 image, UINT32 subtype, UINT64 Address, UINTN TrustCacheSi
     Kernel.Segments[0].Address = image + SIZE_1MB;
     Kernel.Segments[1].Address = image;
     Kernel.Base = (subtype & 0xffffff) == 2 ? image & ~(UINT64)(BLOCK_SIZE - 1) : image;
-    UINT64 TrustCacheWindowOffset, ArgsAddress, TreeAddress, RamdiskAddress, RamdiskBytes, TrustCacheAddress, Used;
-    UINTN RamdiskExpandedSize = SIZE_2MB;
+    UINT64 TrustCacheWindowOffset, ArgsAddress, TreeAddress, RamdiskAddress, RamdiskBytes, TrustCacheAddress, PolicyAddress, Used;
+    UINTN RamdiskExpandedSize = SIZE_2MB, PolicySize = 0;
     BOOLEAN KeepPacked = FALSE;
     struct { UINTN RamdiskSize; } req = {0}, *Request = &req;
     EFI_STATUS Status = ReserveStaticTrustCache(&Kernel, subtype, TrustCacheSize, &TrustCacheWindowOffset);
@@ -46,12 +46,14 @@ static void WriteUnaligned64(UINT64 *p, UINT64 v) { memcpy(p, &v, sizeof(v)); }
 #include "adt-node.inc"
 
 int transfer(UINTN TreeAddress, UINTN TreeSize, UINTN TrustCacheAddress, const void *bundle, UINTN TrustCacheSize) {
-    UINTN offset = 0, ramdisk = MAX_UINTN, TrustCacheOffset = MAX_UINTN, seed = MAX_UINTN;
+    UINTN offset = 0, ramdisk = MAX_UINTN, TrustCacheOffset = MAX_UINTN, PolicyOffset = MAX_UINTN, seed = MAX_UINTN;
     UINTN dram[2] = { MAX_UINTN, MAX_UINTN };
-    UINT64 window = 0;
+    UINT64 window = 0, PolicyAddress = 0;
+    UINTN PolicySize = 0;
+    void *Policies = NULL;
     BOOLEAN packed = FALSE;
     if (!AdtNode((const UINT8 *)TreeAddress, TreeSize, &offset, 0, 3, &ramdisk, &TrustCacheOffset,
-                 &window, &packed, dram, &seed) || offset != TreeSize || TrustCacheOffset == MAX_UINTN) return 0;
+                 &PolicyOffset, &window, &packed, dram, &seed) || offset != TreeSize || TrustCacheOffset == MAX_UINTN) return 0;
     void *TrustCaches = malloc(TrustCacheSize);
     assert(TrustCaches);
     memcpy(TrustCaches, bundle, TrustCacheSize);
