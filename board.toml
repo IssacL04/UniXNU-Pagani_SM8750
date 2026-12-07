@@ -207,7 +207,7 @@ roots = [
 [os_overrides."ios-18.7.11-22H384".payload]
 title = "OnePlus 13T iOS 18.7.11"
 size_mib = 192
-kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "native-ufs-root=1", "pagani-battery=1", "pagani-haptics=2", "pagani-torch=2", "pagani-halt=1", "pagani-rtc=1", "pagani-root-base-mib=10240", "pagani-root-limit-mib=26624"]
+kernel_args = ["-v", "serial=0", "keepsyms=1", "debug=0x14e", "cpus=8", "sheng-smp=1", "sheng-smp-gic=1", "armcpu-self-ipi=1", "native-ufs-root=1", "pagani-battery=1", "pagani-haptics=2", "pagani-torch=2", "pagani-halt=1", "pagani-rtc=1", "pagani-root-base-mib=0", "pagani-root-limit-mib=16384"]
 static_trust_cache_member = "094-31934-044.dmg.aea.trustcache"
 system_trust_cache_member = "094-32062-044.dmg.aea.trustcache"
 trust_cache_sha256 = ["38098c7702f4f3fad9c319e449b29e71c2c15731fe4e3222bd8933f9ab31589b"]
@@ -225,5 +225,5 @@ root_match_volume_uuid = "D38FFE6A-C933-4C2C-BDE0-CCCDC3889156"
 pagani-build-time = 1784692211
 
 [os_overrides."ios-18.7.11-22H384".userdata]
-base_mib = 10240
-limit_mib = 26624
+base_mib = 0
+limit_mib = 16384
